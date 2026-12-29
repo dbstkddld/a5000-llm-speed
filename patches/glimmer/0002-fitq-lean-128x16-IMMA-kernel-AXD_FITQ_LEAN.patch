@@ -1,0 +1,659 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbstkddld <204386382+dbstkddld@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:00:00 +0900
+Subject: [PATCH] fitq: lean 128x16 IMMA kernel (AXD_FITQ_LEAN)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/cli/axd_main.cpp   |   2 +
+ src/kern/gpu_fitq1.cu  | 556 +++++++++++++++++++++++++++++++++++++++++
+ src/kern/gpu_fitq1.cuh |   4 +
+ 3 files changed, 562 insertions(+)
+
+diff --git a/src/cli/axd_main.cpp b/src/cli/axd_main.cpp
+index 805cff6..4b4e21a 100644
+--- a/src/cli/axd_main.cpp
++++ b/src/cli/axd_main.cpp
+@@ -41,6 +41,7 @@
+ #endif
+ 
+ #if defined(AXD_HAVE_CUDA)
++namespace vx::mistral5::fitq1 { int run_fitq1_lean_bench(int dev); }
+ #include "cli/axd_kcheck.h"
+ #include "engine/hybrid_engine.h"
+ #include "quant/fitq_encoder_128.h"
+@@ -2553,6 +2554,7 @@ int main(int argc, char** argv) {
+       if (argc >= 4 && std::string_view(argv[2]) == "--device") dev = std::stoi(argv[3]);
+       return axd::cli::run_gpu_kcheck(dev);
+     }
++    if (cmd == "lean-bench") return vx::mistral5::fitq1::run_fitq1_lean_bench(0);
+     if (cmd == "vision-check") return cmd_vision_check(argc, argv);
+     if (cmd == "speedbench") return cmd_speedbench(argc, argv);
+     if (cmd == "quantize") return cmd_quantize(argc, argv);
+diff --git a/src/kern/gpu_fitq1.cu b/src/kern/gpu_fitq1.cu
+index 8616478..6c08441 100644
+--- a/src/kern/gpu_fitq1.cu
++++ b/src/kern/gpu_fitq1.cu
+@@ -8,8 +8,10 @@
+ #include <array>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <mutex>
++#include <utility>
+ #include <vector>
+ 
+ #include "core/error.h"
+@@ -4433,6 +4435,405 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_imma_128x16_kernel(
+ #endif
+ }
+ 
++// ---- Lean 128x16 FITQ 1.0 IMMA kernel (t4/t5/t6, R = 5..16) ------------------------------------------------------------
++// GA10x issues INT32 at 64 lanes/clk/SM (half of FP32) and LDS at 16 lanes/clk/SM, so on a 64-SM part the 128x16 kernel above
++// is bound by integer issue, not by GDDR6. This variant produces bit-identical int32 accumulators with far fewer INT ops:
++//  - every per-lane shared address is precomputed once; stage / sub-step / tile selection is an immediate offset,
++//  - `x_i8` rows use a 144 B pitch (conflict-free ldmatrix without XOR swizzle),
++//  - global pointers advance by one 64-bit add per 128 columns, no per-step bounds checks (last 128 columns are peeled),
++//  - decode: (A & 0F) + ((A >> 4) & 0F) == A - 15 * ((A >> 4) & 0F), with the x4 scale folded into the K1 multiplier.
++template <int OFF>
++__device__ __forceinline__ uint32_t fitq1_lds32(uint32_t saddr) {
++  uint32_t v = 0u;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  asm volatile("ld.shared.u32 %0, [%1+%2];" : "=r"(v) : "r"(saddr), "n"(OFF));
++#endif
++  return v;
++}
++
++template <int DST_OFF, int SRC_OFF>
++__device__ __forceinline__ void fitq1_cp16_cg_imm(uint32_t sdst, const char* gsrc) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  asm volatile("cp.async.cg.shared.global [%0+%1], [%2+%3], 16;\n" :: "r"(sdst), "n"(DST_OFF), "l"(gsrc), "n"(SRC_OFF));
++#endif
++}
++
++template <int SRC_OFF>
++__device__ __forceinline__ void fitq1_cp16_ca_imm(uint32_t sdst, const char* gsrc, int src_bytes) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  asm volatile("cp.async.ca.shared.global [%0], [%1+%2], 16, %3;\n" :: "r"(sdst), "l"(gsrc), "n"(SRC_OFF), "r"(src_bytes));
++#endif
++}
++
++template <int OFF>
++__device__ __forceinline__ void fitq1_ldsm_x4_imm(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t saddr) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4+%5];\n"
++               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(saddr), "n"(OFF));
++#else
++  r0 = r1 = r2 = r3 = 0u;
++#endif
++}
++
++template <int CODE>
++struct Fitq1LeanPlan {
++  using T = CodeTraits<CODE>;
++  uint32_t aj, aj1, ajh, aj1h;  // byte addresses of the 4 trellis words (step, step + 32) in tile 0 of stage 0
++  uint32_t af, af1;             // byte address of the fine word(s)
++  uint32_t off, k0, k1, fs, fs1, fm0, fm1;
++
++  __device__ __forceinline__ void init(uint32_t tile_base, int step) {
++    Fitq1StepPlan<CODE> p;
++    p.init(step);
++    aj = tile_base + 4u * static_cast<uint32_t>(p.j);
++    aj1 = tile_base + 4u * static_cast<uint32_t>(p.j1);
++    ajh = tile_base + 4u * static_cast<uint32_t>(p.j ^ 8);
++    aj1h = tile_base + 4u * static_cast<uint32_t>(p.j1 ^ 8);
++    af = tile_base + 4u * static_cast<uint32_t>(T::W_c + p.f_idx);
++    af1 = tile_base + 4u * static_cast<uint32_t>(T::W_c + p.f_w1);
++    off = p.off;
++    k0 = p.k0;
++    k1 = p.k1 * static_cast<uint32_t>(T::sc);
++    fs1 = p.f_sh1;
++    fm0 = p.f_m0;
++    fm1 = p.f_m1;
++    // t4 wants 4 * f in place: rotate right by (f_sub - 2) so the 2-bit field lands on bits 2..3 of every byte.
++    fs = (T::f_bits == 2) ? static_cast<uint32_t>((p.f_sub - 2) & 31) : static_cast<uint32_t>(p.f_sub);
++  }
++
++  template <int OFF, bool HI>
++  __device__ __forceinline__ uint32_t decode() const {
++    constexpr int kF = OFF + (HI ? (T::W - T::W_c) * 2 : 0);
++    const uint32_t w_hi = fitq1_lds32<OFF>(HI ? ajh : aj);
++    const uint32_t w_lo = fitq1_lds32<OFF>(HI ? aj1h : aj1);
++    const uint32_t wf = fitq1_lds32<kF>(af);
++    const uint32_t state = __funnelshift_l(w_lo, w_hi, off);
++    const uint32_t A = state * k0;
++    const uint32_t B = state * k1;
++    const uint32_t h = (A >> 4) & 0x0F0F0F0Fu;
++    if constexpr (T::f_bits == 2) {
++      static_assert(T::sc == 1 && T::delta == 4);
++      const uint32_t f4 = __funnelshift_r(wf, wf, fs) & 0x0C0C0C0Cu;
++      return (A + (B & 0x0F0F0F0Fu) + f4) + h * static_cast<uint32_t>(-15);
++    } else {
++      static_assert(T::sc == 4);
++      uint32_t f;
++      if constexpr (T::f_bits == 4) {
++        f = (wf >> fs) & 0x0F0F0F0Fu;
++      } else {
++        const uint32_t wf1 = fitq1_lds32<kF>(af1);
++        f = ((wf >> fs) & fm0) | ((wf1 >> fs1) & fm1);
++      }
++      const uint32_t t = (A << 2) + (B & 0x3C3C3C3Cu);
++      return (h * static_cast<uint32_t>(-60) + t) + f * static_cast<uint32_t>(T::delta);
++    }
++  }
++};
++
++template <int CODE, bool SPLIT_Z = false>
++__global__ void __launch_bounds__(256, 4) m5_fitq1_packed_imma_128x16_lean_kernel(
++    const uint32_t* __restrict__ streams, const uint16_t* __restrict__ s_row,
++    const uint32_t* __restrict__ out_signs, float unit, int rot_out,
++    const int8_t* __restrict__ x_i8, const float* __restrict__ x_scale,
++    const int32_t* __restrict__ x_sum,
++    int R, int M, int K, bool add_to_y, Fitq1OutSeg4 segs,
++    int gz = 1, int32_t* __restrict__ split_ws = nullptr, unsigned int* __restrict__ split_cnt = nullptr) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++  using T = CodeTraits<CODE>;
++  static_assert(T::is_split && T::W_c == 16 && T::L == 32 && !T::is_q2, "lean kernel: t4 / t5 / t6 only");
++  constexpr int NTILES = 2;
++  constexpr int kMaxR = 16;
++  constexpr int kWTiles = (T::W <= 40) ? 4 : 2;
++  constexpr int kSubSteps = 8 / kWTiles;
++  constexpr int kStageBytes = kWTiles * T::W * 4;
++  constexpr int kTileBytes = T::W * 4;
++  constexpr int kChunks = kStageBytes >> 4;            // 32 (t4), 40 (t5), 24 (t6)
++  constexpr int kBPitch = 144;
++  constexpr int kBStage = kMaxR * kBPitch;
++  union SmemUnion {
++    struct {
++      alignas(16) uint32_t tile[8][2][kWTiles * T::W];
++      alignas(16) int8_t b[2][kMaxR][kBPitch];
++    } kloop;
++    float ep[16][132];
++  };
++  __shared__ SmemUnion sm;
++  __shared__ float sm_scale[kMaxR];
++  __shared__ int32_t sm_sum[kMaxR];
++  __shared__ int sm_is_last;
++
++  const int bm0 = static_cast<int>(blockIdx.x) * 128;
++  if (bm0 >= M) return;
++
++  const int tid = static_cast<int>(threadIdx.x);
++  const int warp = tid >> 5;
++  const int lane = tid & 31;
++  const int g_id = lane >> 2;
++  const int t_id = lane & 3;
++  const int tr = (bm0 >> 4) + warp;
++
++  if (tid < kMaxR) {
++    sm_scale[tid] = (tid < R) ? __ldg(x_scale + tid) : 0.0f;
++    sm_sum[tid] = (tid < R) ? __ldg(x_sum + tid) : 0;
++  }
++
++  int32_t id[NTILES][4];
++#pragma unroll
++  for (int nt = 0; nt < NTILES; ++nt) {
++    id[nt][0] = 0; id[nt][1] = 0; id[nt][2] = 0; id[nt][3] = 0;
++  }
++
++  const int tc_n = K >> 4;
++  const int n8 = tc_n >> 3;
++  const int z = SPLIT_Z ? static_cast<int>(blockIdx.y) : 0;
++  const int i0 = SPLIT_Z ? ((n8 * z) / gz) : 0;
++  const int i1 = SPLIT_Z ? ((n8 * (z + 1)) / gz) : n8;
++
++  if (i0 < i1) {
++    const uint32_t tile0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.kloop.tile[warp][0][0]));
++    const uint32_t b0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.kloop.b[0][0][0]));
++    Fitq1LeanPlan<CODE> p;
++    p.init(tile0, lane);
++
++    const uint32_t w_dst = tile0 + 16u * static_cast<uint32_t>(lane);
++    const char* w_src = reinterpret_cast<const char*>(
++        streams + (static_cast<int64_t>(tr) * tc_n + static_cast<int64_t>(i0) * 8) * T::W) + lane * 16;
++
++    const bool b_loader = (tid < 128);
++    const int br = tid >> 3;
++    const int bk16 = tid & 7;
++    const int b_bytes = (b_loader && br < R) ? 16 : 0;
++    const uint32_t b_dst0 = b0 + static_cast<uint32_t>(br * kBPitch + bk16 * 16);
++    const char* b_src = reinterpret_cast<const char*>(x_i8) + static_cast<int64_t>(i0) * 128 +
++                        ((b_bytes != 0) ? (static_cast<int64_t>(br) * K + bk16 * 16) : 0);
++
++    const uint32_t b_rd0 = b0 + static_cast<uint32_t>((((lane >> 4) << 3) | (lane & 7)) * kBPitch + ((lane >> 3) & 1) * 16);
++    const uint32_t b_rd_sum = 2u * b_rd0 + static_cast<uint32_t>(kBStage);
++    const uint32_t b_dst_sum = 2u * b_dst0 + static_cast<uint32_t>(kBStage);
++    uint32_t b_rd = b_rd0;
++    uint32_t b_dst = b_dst0 + static_cast<uint32_t>(kBStage);
++
++    auto issue_w = [&]<int DST_STAGE, int SRC_STAGE>() {
++      if constexpr (kChunks >= 32) {
++        fitq1_cp16_cg_imm<DST_STAGE * kStageBytes, SRC_STAGE * kStageBytes>(w_dst, w_src);
++        if constexpr (kChunks > 32) {
++          if (lane < kChunks - 32) {
++            fitq1_cp16_cg_imm<DST_STAGE * kStageBytes + 512, SRC_STAGE * kStageBytes + 512>(w_dst, w_src);
++          }
++        }
++      } else {
++        if (lane < kChunks) {
++          fitq1_cp16_cg_imm<DST_STAGE * kStageBytes, SRC_STAGE * kStageBytes>(w_dst, w_src);
++        }
++      }
++    };
++    auto mma_pair = [&]<int TOFF, int BOFF>() {
++      const uint32_t a0 = p.template decode<TOFF, false>();
++      const uint32_t a1 = p.template decode<TOFF, true>();
++      const uint32_t a2 = p.template decode<TOFF + kTileBytes, false>();
++      const uint32_t a3 = p.template decode<TOFF + kTileBytes, true>();
++      uint32_t x0, x1, x2, x3;
++      fitq1_ldsm_x4_imm<BOFF>(x0, x1, x2, x3, b_rd);
++      vx::gpu::mma_m16n8k32_s32_u8_s8(id[0][0], id[0][1], id[0][2], id[0][3],
++                                      a0, a1, a2, a3, static_cast<int32_t>(x0), static_cast<int32_t>(x1));
++      vx::gpu::mma_m16n8k32_s32_u8_s8(id[1][0], id[1][1], id[1][2], id[1][3],
++                                      a0, a1, a2, a3, static_cast<int32_t>(x2), static_cast<int32_t>(x3));
++    };
++    auto sub_step = [&]<int S, bool LAST>() {
++      constexpr bool kHasW = !(LAST && S == kSubSteps - 1);
++      constexpr bool kHasB = !LAST && S == 0;
++      if constexpr (kHasW) {
++        issue_w.template operator()<((S + 1) & 1), S + 1>();
++        asm volatile("cp.async.commit_group;\n");
++      }
++      if constexpr (kHasB) {
++        if (b_loader) fitq1_cp16_ca_imm<128>(b_dst, b_src, b_bytes);
++        asm volatile("cp.async.commit_group;\n");
++      }
++      constexpr int kT = (S & 1) * kStageBytes;
++      constexpr int kB = S * kWTiles * 16;
++      mma_pair.template operator()<kT, kB>();
++      if constexpr (kWTiles == 4) mma_pair.template operator()<kT + 2 * kTileBytes, kB + 32>();
++      if constexpr (kHasB) {
++        asm volatile("cp.async.wait_group 1;\n");
++      } else if constexpr (kHasW) {
++        asm volatile("cp.async.wait_group 0;\n");
++      }
++      if constexpr (kHasW) __syncwarp();
++    };
++    auto iter = [&]<bool LAST>() {
++      sub_step.template operator()<0, LAST>();
++      sub_step.template operator()<1, LAST>();
++      if constexpr (kSubSteps == 4) {
++        sub_step.template operator()<2, LAST>();
++        sub_step.template operator()<3, LAST>();
++      }
++    };
++
++    issue_w.template operator()<0, 0>();
++    if (b_loader) fitq1_cp16_ca_imm<0>(b_dst0, b_src, b_bytes);
++    asm volatile("cp.async.commit_group;\n");
++    asm volatile("cp.async.wait_group 0;\n");
++    __syncthreads();
++#pragma unroll 1
++    for (int n = i1 - i0 - 1; n > 0; --n) {
++      iter.template operator()<false>();
++      __syncthreads();
++      w_src += 8 * kTileBytes;
++      b_src += 128;
++      b_rd = b_rd_sum - b_rd;
++      b_dst = b_dst_sum - b_dst;
++    }
++    iter.template operator()<true>();
++  }
++  __syncthreads();
++
++  const int ep_col_lo = warp * 16 + g_id;
++  const int ep_col_hi = ep_col_lo + 8;
++  const int col0 = lane * 4;
++  uint32_t out_sw = 0u;
++  if (rot_out == 128 && out_signs) {
++    out_sw = __ldg(out_signs + ((bm0 + col0) >> 5));
++  }
++  const int out_sh = (bm0 + col0) & 31;
++  float* seg_y = nullptr;
++  int seg_base = 0, seg_ldy = 0;
++  fitq1_resolve_seg(segs, bm0, seg_y, seg_base, seg_ldy);
++  const int seg_col_off = (bm0 - seg_base) + col0;
++
++  if constexpr (!SPLIT_Z) {
++    const float sr_lo = fitq1_f16(__ldg(s_row + bm0 + ep_col_lo)) * unit;
++    const float sr_hi = fitq1_f16(__ldg(s_row + bm0 + ep_col_hi)) * unit;
++    constexpr int kWaves = NTILES >> 1;
++#pragma unroll
++    for (int p = 0; p < kWaves; ++p) {
++      const int tok_base = p * 16;
++      if (tok_base < R) {
++        const int n_toks = min(16, R - tok_base);
++
++#pragma unroll
++        for (int dt = 0; dt < 2; ++dt) {
++          const int t = p * 2 + dt;
++          const int k0 = dt * 8 + 2 * t_id;
++          const int k1 = k0 + 1;
++          if (k0 < n_toks) {
++            const int ti = tok_base + k0;
++            const float xs = sm_scale[ti];
++            const int32_t xa = sm_sum[ti];
++            sm.ep[k0][ep_col_lo] = fitq1_epilogue_scale(id[t][0], xa, T::c256, xs, sr_lo);
++            sm.ep[k0][ep_col_hi] = fitq1_epilogue_scale(id[t][2], xa, T::c256, xs, sr_hi);
++          }
++          if (k1 < n_toks) {
++            const int ti = tok_base + k1;
++            const float xs = sm_scale[ti];
++            const int32_t xa = sm_sum[ti];
++            sm.ep[k1][ep_col_lo] = fitq1_epilogue_scale(id[t][1], xa, T::c256, xs, sr_lo);
++            sm.ep[k1][ep_col_hi] = fitq1_epilogue_scale(id[t][3], xa, T::c256, xs, sr_hi);
++          }
++        }
++        __syncthreads();
++
++        for (int tok = warp; tok < n_toks; tok += 8) {
++          const float4 v = *reinterpret_cast<const float4*>(&sm.ep[tok][col0]);
++          float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
++          if (rot_out == 128) {
++            warp_fwht128_in_reg(v0, v1, v2, v3, lane);
++            if (out_signs) {
++              if ((out_sw >> (out_sh + 0)) & 1u) v0 = -v0;
++              if ((out_sw >> (out_sh + 1)) & 1u) v1 = -v1;
++              if ((out_sw >> (out_sh + 2)) & 1u) v2 = -v2;
++              if ((out_sw >> (out_sh + 3)) & 1u) v3 = -v3;
++            }
++          }
++          float* dst = seg_y + static_cast<int64_t>(tok_base + tok) * seg_ldy + seg_col_off;
++          if (add_to_y) {
++            const float4 cur = *reinterpret_cast<const float4*>(dst);
++            *reinterpret_cast<float4*>(dst) = make_float4(cur.x + v0, cur.y + v1, cur.z + v2, cur.w + v3);
++          } else {
++            *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
++          }
++        }
++        if (p + 1 < kWaves && (p + 1) * 16 < R) __syncthreads();
++      }
++    }
++  } else {
++    const int gr_lo = bm0 + ep_col_lo;
++    const int gr_hi = bm0 + ep_col_hi;
++#pragma unroll
++    for (int nt = 0; nt < NTILES; ++nt) {
++      if (nt == 0 || (nt * 8 < R)) {
++        const int c0 = nt * 8 + 2 * t_id;
++        const int c1 = c0 + 1;
++        if (c0 < R) {
++          split_ws[(static_cast<int64_t>(z) * R + c0) * M + gr_lo] = id[nt][0];
++          split_ws[(static_cast<int64_t>(z) * R + c0) * M + gr_hi] = id[nt][2];
++        }
++        if (c1 < R) {
++          split_ws[(static_cast<int64_t>(z) * R + c1) * M + gr_lo] = id[nt][1];
++          split_ws[(static_cast<int64_t>(z) * R + c1) * M + gr_hi] = id[nt][3];
++        }
++      }
++    }
++    __syncthreads();
++    if (tid == 0) {
++      __threadfence();
++      sm_is_last = (atomicInc(&split_cnt[blockIdx.x], static_cast<unsigned int>(gz - 1)) ==
++                    static_cast<unsigned int>(gz - 1)) ? 1 : 0;
++    }
++    __syncthreads();
++    if (sm_is_last) {
++      __threadfence();
++      for (int tok_base = 0; tok_base < R; tok_base += 16) {
++        const int n_toks = min(16, R - tok_base);
++        const int n_cells = n_toks * 128;
++        for (int cell = tid; cell < n_cells; cell += 256) {
++          const int tok_loc = cell >> 7;
++          const int lr = cell & 127;
++          const int ti = tok_base + tok_loc;
++          const int gr = bm0 + lr;
++          int32_t tot = 0;
++          for (int zz = 0; zz < gz; ++zz) {
++            const int32_t* p_ws = split_ws + (static_cast<int64_t>(zz) * R + ti) * M + gr;
++            int32_t v;
++            asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(v) : "l"(p_ws));
++            tot += v;
++          }
++          const float sr_g = fitq1_f16(__ldg(s_row + gr)) * unit;
++          sm.ep[tok_loc][lr] = fitq1_epilogue_scale(tot, sm_sum[ti], T::c256, sm_scale[ti], sr_g);
++        }
++        __syncthreads();
++
++        for (int tok = warp; tok < n_toks; tok += 8) {
++          const float4 v = *reinterpret_cast<const float4*>(&sm.ep[tok][col0]);
++          float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
++          if (rot_out == 128) {
++            warp_fwht128_in_reg(v0, v1, v2, v3, lane);
++            if (out_signs) {
++              if ((out_sw >> (out_sh + 0)) & 1u) v0 = -v0;
++              if ((out_sw >> (out_sh + 1)) & 1u) v1 = -v1;
++              if ((out_sw >> (out_sh + 2)) & 1u) v2 = -v2;
++              if ((out_sw >> (out_sh + 3)) & 1u) v3 = -v3;
++            }
++          }
++          float* dst = seg_y + static_cast<int64_t>(tok_base + tok) * seg_ldy + seg_col_off;
++          if (add_to_y) {
++            const float4 cur = *reinterpret_cast<const float4*>(dst);
++            *reinterpret_cast<float4*>(dst) = make_float4(cur.x + v0, cur.y + v1, cur.z + v2, cur.w + v3);
++          } else {
++            *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
++          }
++        }
++        if (tok_base + 16 < R) __syncthreads();
++      }
++    }
++  }
++#else
++  (void)streams; (void)s_row; (void)out_signs; (void)unit; (void)rot_out;
++  (void)x_i8; (void)x_scale; (void)x_sum; (void)R; (void)M; (void)K; (void)add_to_y; (void)segs;
++  (void)gz; (void)split_ws; (void)split_cnt;
++#endif
++}
++
+ // High-bandwidth Ampere `M=1..7` Pure-AR `dp4a_128` Kernel (`sm_80`/`sm_86`, 1 CTA = 128 output rows = 8 warps):
+ // - Warp-local 2-stage `cp.async.cg.16B` (L1 bypass -> `x_i8` stays 100% resident in L1 cache across all K-iters!)
+ // - Batches 4 tiles (`64` cols, `256..512 B` coalesced) for `W <= 32` (`t2..t4`) or 2 tiles for `t5/t6`, ZERO `__syncthreads()` in K-loop!
+@@ -5994,6 +6395,27 @@ inline void fitq1_ensure_carveout_100(KernelFn fn, std::array<uint8_t, 16>& done
+ 
+ // ---- Host Launchers ----
+ 
++// `AXD_FITQ_LEAN=0` falls back to the stock 128x16 kernel; `AXD_FITQ_GZ` overrides the Split-K count of the lean path.
++struct Fitq1LeanEnv {
++  bool on = true;
++  int gz_small = 0;
++  int gz_large = 0;
++};
++inline Fitq1LeanEnv& fitq1_lean_env() {
++  static Fitq1LeanEnv e = [] {
++    Fitq1LeanEnv v;
++    if (const char* p = std::getenv("AXD_FITQ_LEAN"); p && *p) v.on = (std::atoi(p) != 0);
++    if (const char* p = std::getenv("AXD_FITQ_GZ"); p && *p) v.gz_small = std::atoi(p);
++    return v;
++  }();
++  return e;
++}
++
++void fitq1_set_lean(bool on, int gz) {
++  fitq1_lean_env().on = on;
++  fitq1_lean_env().gz_small = gz;
++}
++
+ void launch_m5_fitq1_rot_a8(const float* x, const uint32_t* sign_in, int R, int K, int rot_in,
+                             bool apply_relu2, float clamp_c,
+                             int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out,
+@@ -6219,6 +6641,8 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
+   const bool use_imma_128x128 = can_fuse_128 && (R >= 96) && (m_blks128 * ((R + 127) >> 7) >= sms * 2);
+   const bool use_imma_128x64 = can_fuse_128 && !use_imma_128x128 && (R >= 33);
+   const bool use_imma_128x16 = can_fuse_128 && (R <= 32) && (m_blks128 >= 16);
++  const bool use_lean = use_imma_128x16 && fitq1_lean_env().on && (R >= 5) && (R <= 16) && ((K & 127) == 0) &&
++                        (code >= kCodeT4) && (code <= kCodeT6);
+   const bool use_imma_ks = use_imma && !use_imma_128x128 && !use_imma_128x64 && !use_imma_128x16 &&
+                            (R <= 32) && ((M & 15) == 0);
+   const bool use_dp4a_128 = !exact_mode && !det_mode && !use_imma && all_128 &&
+@@ -6244,6 +6668,17 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
+         if (sc.d_ws && sc.d_cnt) gz = cand_gz;
+       }
+     }
++    if (use_lean) {
++      const int gz_env = (M <= Fitq1SplitKScratch::kMaxRows) ? fitq1_lean_env().gz_small : fitq1_lean_env().gz_large;
++      if (gz_env > 0) {
++        gz = 1;
++        const int cand = std::min({gz_env, kWsCapRows / std::max(1, R), K >> 7});
++        if (cand > 1 && M <= Fitq1SplitKScratch::kMaxRows) {
++          sc = get_fitq1_splitk_scratch(s);
++          if (sc.d_ws && sc.d_cnt) gz = cand;
++        }
++      }
++    }
+   } else if (use_dp4a_128) {
+     const int k_tiles_b = (code <= kCodeT5) ? 4 : 2;
+     const int n_batches = (K >> 4) / k_tiles_b;
+@@ -6281,6 +6716,22 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
+       const dim3 grid(static_cast<unsigned>(m_blks128), static_cast<unsigned>((R + 63) >> 6));
+       m5_fitq1_packed_imma_128x64_kernel<C><<<grid, 256, 0, s>>>(
+           streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs);
++    } else if (use_lean) {
++      if constexpr (C >= kCodeT4 && C <= kCodeT6) {
++        static std::array<uint8_t, 16> c65_lean{};
++        fitq1_ensure_carveout(m5_fitq1_packed_imma_128x16_lean_kernel<C, false>, 65, c65_lean, s);
++        static std::array<uint8_t, 16> c65_lean_z{};
++        fitq1_ensure_carveout(m5_fitq1_packed_imma_128x16_lean_kernel<C, true>, 65, c65_lean_z, s);
++        if (gz > 1) {
++          const dim3 grid(static_cast<unsigned>(m_blks128), static_cast<unsigned>(gz));
++          m5_fitq1_packed_imma_128x16_lean_kernel<C, true><<<grid, 256, 0, s>>>(
++              streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs,
++              gz, sc.d_ws, sc.d_cnt);
++        } else {
++          m5_fitq1_packed_imma_128x16_lean_kernel<C, false><<<static_cast<unsigned>(m_blks128), 256, 0, s>>>(
++              streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs);
++        }
++      }
+     } else if (use_imma_128x16) {
+       auto launch_128x16 = [&]<int NT>() {
+         if (gz > 1) {
+@@ -6763,6 +7214,111 @@ void fitq1_reduce_cells_kcheck(const float* cell_out, const int32_t* cell_row,
+   k_fitq1_reduce_cells_kcheck<<<grid, 256, 0, s>>>(cell_out, cell_row, n_cells, R, D, z_out, cell_order);
+ }
+ 
++int run_fitq1_lean_bench(int dev) {
++  if (cudaSetDevice(dev) != cudaSuccess) return 1;
++  struct Shape { const char* name; int M, K; };
++  const std::array<Shape, 4> shapes{{{"gate_up", 39936, 6656}, {"down", 6656, 19968}, {"attn", 13312, 6656}, {"attn_o", 6656, 6656}}};
++  constexpr int kMaxMK = 39936 * 6656;
++  constexpr int kMaxM = 39936;
++  constexpr int kMaxKc = 19968;
++  constexpr int kR = 16;
++  const size_t w_bytes = static_cast<size_t>(kMaxMK) / 256 * 48 * 4;
++  uint32_t *d_w = nullptr, *d_sg = nullptr;
++  uint16_t* d_sr = nullptr;
++  int8_t* d_x = nullptr;
++  float *d_xs = nullptr, *d_y0 = nullptr, *d_y1 = nullptr;
++  int32_t* d_sum = nullptr;
++  VX_CK_ALLOC(cudaMalloc(&d_w, w_bytes));
++  VX_CK_ALLOC(cudaMalloc(&d_sg, kMaxM / 8 + 16));
++  VX_CK_ALLOC(cudaMalloc(&d_sr, kMaxM * sizeof(uint16_t)));
++  VX_CK_ALLOC(cudaMalloc(&d_x, static_cast<size_t>(kR) * kMaxKc));
++  VX_CK_ALLOC(cudaMalloc(&d_xs, kR * sizeof(float)));
++  VX_CK_ALLOC(cudaMalloc(&d_sum, kR * sizeof(int32_t)));
++  VX_CK_ALLOC(cudaMalloc(&d_y0, static_cast<size_t>(kR) * kMaxM * sizeof(float)));
++  VX_CK_ALLOC(cudaMalloc(&d_y1, static_cast<size_t>(kR) * kMaxM * sizeof(float)));
++
++  uint64_t rng = 0x9E3779B97F4A7C15ull;
++  auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
++  std::vector<uint64_t> h_w(w_bytes / 8);
++  for (auto& v : h_w) v = next();
++  VX_CK(cudaMemcpy(d_w, h_w.data(), w_bytes, cudaMemcpyHostToDevice));
++  VX_CK(cudaMemcpy(d_sg, h_w.data(), kMaxM / 8, cudaMemcpyHostToDevice));
++  std::vector<uint16_t> h_sr(kMaxM);
++  for (auto& v : h_sr) v = static_cast<uint16_t>(0x3400u + (next() & 0x3FFu));
++  VX_CK(cudaMemcpy(d_sr, h_sr.data(), h_sr.size() * 2, cudaMemcpyHostToDevice));
++  std::vector<int8_t> h_x(static_cast<size_t>(kR) * kMaxKc);
++  for (auto& v : h_x) v = static_cast<int8_t>(static_cast<int>(next() % 255) - 127);
++  VX_CK(cudaMemcpy(d_x, h_x.data(), h_x.size(), cudaMemcpyHostToDevice));
++  std::array<float, kR> h_xs{};
++  for (auto& v : h_xs) v = 0.01f + static_cast<float>(next() & 1023) * 1e-4f;
++  VX_CK(cudaMemcpy(d_xs, h_xs.data(), sizeof(h_xs), cudaMemcpyHostToDevice));
++
++  int failures = 0;
++  cudaEvent_t e0{}, e1{};
++  VX_CK(cudaEventCreate(&e0));
++  VX_CK(cudaEventCreate(&e1));
++  const Fitq1LeanEnv saved = fitq1_lean_env();
++  const std::array<std::pair<uint8_t, int>, 3> codes{{{static_cast<uint8_t>(kCodeT4), 32}, {static_cast<uint8_t>(kCodeT5), 40}, {static_cast<uint8_t>(kCodeT6), 48}}};
++  std::printf("[lean-bench] SMs=%d R=16 (GB/s counts packed weights only)\n", fitq1_device_sm_count());
++  for (const auto& sh : shapes) {
++    std::array<int32_t, kR> h_sum{};
++    for (int r = 0; r < kR; ++r) {
++      for (int k = 0; k < sh.K; ++k) h_sum[static_cast<size_t>(r)] += h_x[static_cast<size_t>(r) * sh.K + k];
++    }
++    VX_CK(cudaMemcpy(d_sum, h_sum.data(), sizeof(h_sum), cudaMemcpyHostToDevice));
++    for (const auto& [code, W] : codes) {
++      const double gb = static_cast<double>(sh.M) * sh.K / 256.0 * W * 4.0 / 1e9;
++      auto run = [&](float* y, int R, int n, bool lean, int gz) {
++        fitq1_set_lean(lean, gz);
++        Fitq1OutSeg4 seg{};
++        seg.y[0] = y; seg.end_row[0] = sh.M; seg.ldy[0] = sh.M; seg.nseg = 1;
++        for (int warm = 0; warm < 2; ++warm) {
++          VX_CK(cudaDeviceSynchronize());
++          VX_CK(cudaEventRecord(e0));
++          for (int i = 0; i < (warm == 0 ? 3 : n); ++i) {
++            launch_m5_fitq1_packed_linear_segs(code, d_w, d_sr, d_sg, 0.01f, 0, 128, d_x, d_xs, d_sum, nullptr,
++                                               R, sh.M, sh.K, seg, false, false, false, nullptr);
++          }
++          VX_CK(cudaEventRecord(e1));
++          VX_CK(cudaEventSynchronize(e1));
++        }
++        float ms = 0.0f;
++        VX_CK(cudaEventElapsedTime(&ms, e0, e1));
++        return static_cast<double>(ms) / n;
++      };
++      std::vector<float> h0(static_cast<size_t>(kR) * sh.M), h1(h0.size());
++      bool same = true;
++      for (const int R : {16, 11, 8}) {
++        for (const int gz : {0, 3}) {
++          (void)run(d_y0, R, 1, false, 0);
++          (void)run(d_y1, R, 1, true, gz);
++          const size_t nb = static_cast<size_t>(R) * sh.M * sizeof(float);
++          VX_CK(cudaMemcpy(h0.data(), d_y0, nb, cudaMemcpyDeviceToHost));
++          VX_CK(cudaMemcpy(h1.data(), d_y1, nb, cudaMemcpyDeviceToHost));
++          if (std::memcmp(h0.data(), h1.data(), nb) != 0) same = false;
++        }
++      }
++      if (!same) ++failures;
++      const int n = 200;
++      const double t0 = run(d_y0, 16, n, false, 0);
++      const double t1 = run(d_y1, 16, n, true, 0);
++      std::printf(" [%s] %-8s W=%d stock %.3f ms (%.0f GB/s) lean %.3f ms (%.0f GB/s) x%.2f |", same ? "PASS" : "FAIL",
++                  sh.name, W, t0, gb / t0 * 1e3, t1, gb / t1 * 1e3, t0 / t1);
++      if (sh.M <= Fitq1SplitKScratch::kMaxRows) {
++        for (const int gz : {1, 2, 3, 4, 5, 6, 8}) std::printf(" gz%d %.3f", gz, run(d_y1, 16, n / 2, true, gz));
++      }
++      std::printf("\n");
++      std::fflush(stdout);
++    }
++  }
++  fitq1_lean_env() = saved;
++  (void)cudaEventDestroy(e0); (void)cudaEventDestroy(e1);
++  (void)cudaFree(d_w); (void)cudaFree(d_sg); (void)cudaFree(d_sr); (void)cudaFree(d_x);
++  (void)cudaFree(d_xs); (void)cudaFree(d_sum); (void)cudaFree(d_y0); (void)cudaFree(d_y1);
++  std::printf("[lean-bench] failures=%d\n", failures);
++  return failures;
++}
++
+ int run_fitq1_synthetic_kcheck(int dev) {
+   VX_CK(cudaSetDevice(dev));
+   int fails = 0;
+diff --git a/src/kern/gpu_fitq1.cuh b/src/kern/gpu_fitq1.cuh
+index 35f4a1b..021c125 100644
+--- a/src/kern/gpu_fitq1.cuh
++++ b/src/kern/gpu_fitq1.cuh
+@@ -230,4 +230,8 @@ void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
+ // Synthetic Ampere GPU verification for all FITQ 1.0 kernels (returns 0 on pass).
+ int run_fitq1_synthetic_kcheck(int dev);
+ 
++// Lean 128x16 kernel controls (A/B) and stock-vs-lean parity + timing check on random packed streams.
++void fitq1_set_lean(bool on, int gz);
++int run_fitq1_lean_bench(int dev);
++
+ }  // namespace vx::mistral5::fitq1
+-- 
+2.54.0.windows.1
+

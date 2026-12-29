@@ -1,0 +1,925 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbstkddld <204386382+dbstkddld@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:00:00 +0900
+Subject: [PATCH] spec: draft tree with one drawn child per node
+ (AXD_SPEC_TREE)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kern/gpu_fitq1.cu         |  54 +++--
+ src/spec/dflash_drafter.cu    |   5 +-
+ src/spec/drawn_tree.h         | 413 ++++++++++++++++++++++++++++++++++
+ src/spec/drawn_tree_model.inc |  79 +++++++
+ src/spec/speculative.cpp      | 137 ++++++++++-
+ 5 files changed, 654 insertions(+), 34 deletions(-)
+ create mode 100644 src/spec/drawn_tree.h
+ create mode 100644 src/spec/drawn_tree_model.inc
+
+diff --git a/src/kern/gpu_fitq1.cu b/src/kern/gpu_fitq1.cu
+index 6c08441..0f6cf8e 100644
+--- a/src/kern/gpu_fitq1.cu
++++ b/src/kern/gpu_fitq1.cu
+@@ -4458,10 +4458,10 @@ __device__ __forceinline__ void fitq1_cp16_cg_imm(uint32_t sdst, const char* gsr
+ #endif
+ }
+ 
+-template <int SRC_OFF>
++template <int DST_OFF, int SRC_OFF>
+ __device__ __forceinline__ void fitq1_cp16_ca_imm(uint32_t sdst, const char* gsrc, int src_bytes) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+-  asm volatile("cp.async.ca.shared.global [%0], [%1+%2], 16, %3;\n" :: "r"(sdst), "l"(gsrc), "n"(SRC_OFF), "r"(src_bytes));
++  asm volatile("cp.async.ca.shared.global [%0+%1], [%2+%3], 16, %4;\n" :: "r"(sdst), "n"(DST_OFF), "l"(gsrc), "n"(SRC_OFF), "r"(src_bytes));
+ #endif
+ }
+ 
+@@ -4608,10 +4608,6 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_imma_128x16_lean_kerne
+                         ((b_bytes != 0) ? (static_cast<int64_t>(br) * K + bk16 * 16) : 0);
+ 
+     const uint32_t b_rd0 = b0 + static_cast<uint32_t>((((lane >> 4) << 3) | (lane & 7)) * kBPitch + ((lane >> 3) & 1) * 16);
+-    const uint32_t b_rd_sum = 2u * b_rd0 + static_cast<uint32_t>(kBStage);
+-    const uint32_t b_dst_sum = 2u * b_dst0 + static_cast<uint32_t>(kBStage);
+-    uint32_t b_rd = b_rd0;
+-    uint32_t b_dst = b_dst0 + static_cast<uint32_t>(kBStage);
+ 
+     auto issue_w = [&]<int DST_STAGE, int SRC_STAGE>() {
+       if constexpr (kChunks >= 32) {
+@@ -4633,25 +4629,25 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_imma_128x16_lean_kerne
+       const uint32_t a2 = p.template decode<TOFF + kTileBytes, false>();
+       const uint32_t a3 = p.template decode<TOFF + kTileBytes, true>();
+       uint32_t x0, x1, x2, x3;
+-      fitq1_ldsm_x4_imm<BOFF>(x0, x1, x2, x3, b_rd);
++      fitq1_ldsm_x4_imm<BOFF>(x0, x1, x2, x3, b_rd0);
+       vx::gpu::mma_m16n8k32_s32_u8_s8(id[0][0], id[0][1], id[0][2], id[0][3],
+                                       a0, a1, a2, a3, static_cast<int32_t>(x0), static_cast<int32_t>(x1));
+       vx::gpu::mma_m16n8k32_s32_u8_s8(id[1][0], id[1][1], id[1][2], id[1][3],
+                                       a0, a1, a2, a3, static_cast<int32_t>(x2), static_cast<int32_t>(x3));
+     };
+-    auto sub_step = [&]<int S, bool LAST>() {
++    auto sub_step = [&]<int S, int P, bool LAST>() {   // P = parity of the 128-col step inside one 256-col trip
+       constexpr bool kHasW = !(LAST && S == kSubSteps - 1);
+       constexpr bool kHasB = !LAST && S == 0;
+       if constexpr (kHasW) {
+-        issue_w.template operator()<((S + 1) & 1), S + 1>();
++        issue_w.template operator()<((S + 1) & 1), P * kSubSteps + S + 1>();
+         asm volatile("cp.async.commit_group;\n");
+       }
+       if constexpr (kHasB) {
+-        if (b_loader) fitq1_cp16_ca_imm<128>(b_dst, b_src, b_bytes);
++        if (b_loader) fitq1_cp16_ca_imm<(P ^ 1) * kBStage, (P + 1) * 128>(b_dst0, b_src, b_bytes);
+         asm volatile("cp.async.commit_group;\n");
+       }
+       constexpr int kT = (S & 1) * kStageBytes;
+-      constexpr int kB = S * kWTiles * 16;
++      constexpr int kB = P * kBStage + S * kWTiles * 16;
+       mma_pair.template operator()<kT, kB>();
+       if constexpr (kWTiles == 4) mma_pair.template operator()<kT + 2 * kTileBytes, kB + 32>();
+       if constexpr (kHasB) {
+@@ -4661,30 +4657,37 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_imma_128x16_lean_kerne
+       }
+       if constexpr (kHasW) __syncwarp();
+     };
+-    auto iter = [&]<bool LAST>() {
+-      sub_step.template operator()<0, LAST>();
+-      sub_step.template operator()<1, LAST>();
++    auto iter = [&]<int P, bool LAST>() {
++      sub_step.template operator()<0, P, LAST>();
++      sub_step.template operator()<1, P, LAST>();
+       if constexpr (kSubSteps == 4) {
+-        sub_step.template operator()<2, LAST>();
+-        sub_step.template operator()<3, LAST>();
++        sub_step.template operator()<2, P, LAST>();
++        sub_step.template operator()<3, P, LAST>();
+       }
+     };
+ 
+     issue_w.template operator()<0, 0>();
+-    if (b_loader) fitq1_cp16_ca_imm<0>(b_dst0, b_src, b_bytes);
++    if (b_loader) fitq1_cp16_ca_imm<0, 0>(b_dst0, b_src, b_bytes);
+     asm volatile("cp.async.commit_group;\n");
+     asm volatile("cp.async.wait_group 0;\n");
+     __syncthreads();
++    int n = i1 - i0;
+ #pragma unroll 1
+-    for (int n = i1 - i0 - 1; n > 0; --n) {
+-      iter.template operator()<false>();
++    for (; n > 2; n -= 2) {
++      iter.template operator()<0, false>();
++      __syncthreads();
++      iter.template operator()<1, false>();
+       __syncthreads();
+-      w_src += 8 * kTileBytes;
+-      b_src += 128;
+-      b_rd = b_rd_sum - b_rd;
+-      b_dst = b_dst_sum - b_dst;
++      w_src += 16 * kTileBytes;
++      b_src += 256;
++    }
++    if (n == 2) {
++      iter.template operator()<0, false>();
++      __syncthreads();
++      iter.template operator()<1, true>();
++    } else {
++      iter.template operator()<0, true>();
+     }
+-    iter.template operator()<true>();
+   }
+   __syncthreads();
+ 
+@@ -6669,7 +6672,8 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
+       }
+     }
+     if (use_lean) {
+-      const int gz_env = (M <= Fitq1SplitKScratch::kMaxRows) ? fitq1_lean_env().gz_small : fitq1_lean_env().gz_large;
++      int gz_env = (M <= Fitq1SplitKScratch::kMaxRows) ? fitq1_lean_env().gz_small : fitq1_lean_env().gz_large;
++      if (gz_env <= 0 && gz > 1 && K >= 16384) gz_env = 8;  // Few long rows (`ffn_down`): shorter blocks, no idle tail
+       if (gz_env > 0) {
+         gz = 1;
+         const int cand = std::min({gz_env, kWsCapRows / std::max(1, R), K >> 7});
+diff --git a/src/spec/dflash_drafter.cu b/src/spec/dflash_drafter.cu
+index be1c891..2dbc56b 100644
+--- a/src/spec/dflash_drafter.cu
++++ b/src/spec/dflash_drafter.cu
+@@ -2446,6 +2446,7 @@ void DFlashDrafter::propose_block(int32_t root_token,
+   const bool want_logits = (logits_out != nullptr);
+   const bool want_lattice = (lattice_out != nullptr) && impl_->d_lattice != nullptr;
+   if (lattice_out) lattice_out->n_pos = 0;
++  const bool want_chain = !want_lattice || want_prop || draft_tokens_out != nullptr;
+   const auto head = impl_->target.shared_output_head();
+ 
+   const bool do_prof = impl_->profile_dflash && !impl_->profile_dflash_printed && impl_->calls == 2;
+@@ -2677,7 +2678,7 @@ void DFlashDrafter::propose_block(int32_t root_token,
+             top_k, impl_->d_cand_unary, impl_->d_cand_ids, impl_->d_row_mass);
+       }
+ 
+-      k_dflash2_selector_parallel<<<1, 512, 0, impl_->stream>>>(
++      if (want_chain) k_dflash2_selector_parallel<<<1, 512, 0, impl_->stream>>>(
+           impl_->d_cand_unary, impl_->d_cand_ids, impl_->d_row_mass, impl_->d_sel_hidden,
+           impl_->w_sel_pred.d_ptr, impl_->w_sel_pred.type, impl_->w_sel_pred.row_bytes, impl_->w_sel_pred.split_q8_256,
+           impl_->w_sel_succ.d_ptr, impl_->w_sel_succ.type, impl_->w_sel_succ.row_bytes, impl_->w_sel_succ.split_q8_256,
+@@ -2708,7 +2709,7 @@ void DFlashDrafter::propose_block(int32_t root_token,
+     DFlashGraphKey key{q_len, n_draft, static_cast<uint8_t>(stochastic ? 1 : 0),
+                        static_cast<uint8_t>(want_prop ? 1 : 0),
+                        static_cast<uint8_t>(want_logits ? 1 : 0),
+-                       static_cast<uint8_t>(want_lattice ? 1 : 0)};
++                       static_cast<uint8_t>(want_lattice ? (want_chain ? 1 : 2) : 0)};
+     DFlashGraphEntry* entry = nullptr;
+     for (auto& g : impl_->propose_graphs) {
+       if (g.key == key) { entry = &g; break; }
+diff --git a/src/spec/drawn_tree.h b/src/spec/drawn_tree.h
+new file mode 100644
+index 0000000..6878508
+--- /dev/null
++++ b/src/spec/drawn_tree.h
+@@ -0,0 +1,413 @@
++#pragma once
++// Draft tree with one drawn child per node (`AXD_SPEC_TREE=1`, `T > 0`).
++//
++// The tree policy (which candidates to verify) and its small fitted networks are adapted from glimmer-turbo
++// `common/spec-tree.cpp`, MIT License, Copyright (c) 2026 The glimmer-turbo authors.
++//
++// The DFlash-2 selector lattice gives `P(next = k | prev = i)` for every candidate pair. The tree grows by the chance
++// that a node is reached. The first child of a node is drawn from the draft distribution `q` of that node, further
++// children are fixed candidates. Verification is lossless for any tree and any `q` as long as
++// - the decision to draw a child is made before its value is seen, and a drawn child is never dropped
++// - the drawn child `d` is accepted with probability `min(1, p(d) / q(d))`, else the token comes from `norm(max(0, p - q))`
++// - that residual token only continues the round when it equals one of the fixed children
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <functional>
++#include <queue>
++#include <span>
++#include <vector>
++
++#include "engine/hybrid_engine.h"
++#include "spec/dflash_drafter.h"
++
++namespace axd::spec {
++
++struct DrawnTreeOptions {
++  int n_nodes = 16;
++  int depth_max = 99;
++  bool suffix = true;     // Candidate from the longest earlier match of the path
++  float temp = 1.0f;
++  float entropy = 0.3f;   // Mean entropy of the target over the last tokens
++  float q_min = 0.02f;    // Candidates below `q_min * max(q)` are never drawn
++  int force_rows = 0;     // Fixed tree size (0 = decide by cost)
++  std::function<double(int)> round_cost_ms;            // Cost of one round with this many rows
++  const std::function<bool(int32_t)>* is_stop_tok = nullptr;
++};
++
++struct DrawnTree {
++  static constexpr int kRowWidth = DFlashLattice::kMaxTopK + 1;
++  engine::TreeWindow tree;
++  std::vector<int32_t> drawn_row;  // Per node: row of `q_ids`/`q_probs` it was drawn from, or -1 for a fixed candidate
++  std::vector<int32_t> q_ids;      // [rows, kRowWidth]
++  std::vector<float> q_probs;      // [rows, kRowWidth]
++  std::vector<float> pred;         // Per node: predicted chance to be accepted once its parent is
++  double expected_tau = 1.0;
++};
++
++class DrawnTreeBuilder {
++ public:
++  // Tokens before the root of the next round.
++  void reset(std::span<const int32_t> toks) {
++    hist_.clear();
++    prev_.clear();
++    std::fill(last_.begin(), last_.end(), -1);
++    hist_.reserve(toks.size() + 4096);
++    prev_.reserve(toks.size() + 4096);
++    for (int32_t t : toks) append(t);
++  }
++
++  void append(int32_t t) {
++    const size_t id = static_cast<size_t>(std::max(t, 0));
++    if (id >= last_.size()) last_.resize(id + 1, -1);
++    hist_.push_back(static_cast<int32_t>(id));
++    prev_.push_back(last_[id]);
++    last_[id] = static_cast<int32_t>(hist_.size()) - 1;
++  }
++
++  // `u01` returns uniform numbers in [0, 1) that verification does not see.
++  template <typename U01>
++  DrawnTree build(const DFlashLattice& lat, int32_t root_tok, const DrawnTreeOptions& opt, U01&& u01) {
++    append(root_tok);
++    DrawnTree out;
++    build_impl(lat, root_tok, opt, u01, out);
++    last_[static_cast<size_t>(hist_.back())] = prev_.back();
++    hist_.pop_back();
++    prev_.pop_back();
++    return out;
++  }
++
++ private:
++  static constexpr int kLenMax = 32;   // Longest match that is told apart
++  static constexpr int kScan = 1024;   // Earlier occurrences of the root token that are looked at
++  static constexpr int kMaxCand = DrawnTree::kRowWidth;
++
++  struct Match {
++    int32_t end;
++    int32_t len;
++  };
++
++  // What the builder believes about the children of one node
++  struct Row {
++    int n = 0;
++    int depth = 0;
++    int32_t ids[kMaxCand] = {};
++    float p[kMaxCand] = {};  // Estimated target probability
++    float q[kMaxCand] = {};  // Draft distribution
++    bool used[kMaxCand] = {};
++    float rest = 0.0f;       // Estimated target probability outside of the candidates
++    bool draw = false;
++    int drawn = -1;
++    float acc = 0.0f;
++  };
++
++  enum Net { kNetP, kNetQ, kNetAccept, kNetResidual, kNetSuffix, kNetCount };
++  static constexpr int kNets[kNetCount][3] = {{15, 24, 4}, {15, 24, 4}, {8, 16, 1}, {8, 16, 1}, {6, 16, 1}};
++  static constexpr int net_size(int i) { return (kNets[i][0] + 1) * kNets[i][1] + (kNets[i][1] + 1) * kNets[i][2]; }
++  static constexpr int net_offset(int i) { return i == 0 ? 0 : net_offset(i - 1) + net_size(i - 1); }
++
++  static void net_eval(int net, const float* x, float* y) {
++    static constexpr float kModel[] = {
++#include "spec/drawn_tree_model.inc"
++    };
++    static_assert(sizeof(kModel) / sizeof(float) == static_cast<size_t>(net_offset(kNetCount)));
++    const int ni = kNets[net][0];
++    const int nh = kNets[net][1];
++    const int no = kNets[net][2];
++    const float* w = kModel + net_offset(net);  // Hidden weights, hidden bias, output weights, output bias
++    float h[24];
++    for (int j = 0; j < nh; ++j) {
++      float s = w[ni * nh + j];
++      for (int i = 0; i < ni; ++i) s += w[j * ni + i] * x[i];
++      h[j] = std::tanh(s);
++    }
++    w += (ni + 1) * nh;
++    for (int j = 0; j < no; ++j) {
++      y[j] = w[nh * no + j];
++      for (int i = 0; i < nh; ++i) y[j] += w[j * nh + i] * h[i];
++    }
++  }
++
++  static float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
++  static float lg(float x) { return std::log(std::max(x, 1e-4f)) / 3.0f; }
++
++  std::vector<Match> match_root() const {
++    std::vector<Match> res;
++    const int32_t i_last = static_cast<int32_t>(hist_.size()) - 1;
++    int n_scan = 0;
++    for (int32_t e = prev_[static_cast<size_t>(i_last)]; e >= 0 && n_scan < kScan; e = prev_[static_cast<size_t>(e)], ++n_scan) {
++      int32_t len = 1;
++      while (len < kLenMax && e - len >= 0 &&
++             hist_[static_cast<size_t>(e - len)] == hist_[static_cast<size_t>(i_last - len)]) {
++        ++len;
++      }
++      res.push_back({e, len});
++    }
++    return res;
++  }
++
++  std::vector<Match> match_child(const std::vector<Match>& hits, int32_t id) const {
++    std::vector<Match> res;
++    for (const auto& h : hits) {
++      if (h.end + 2 < static_cast<int32_t>(hist_.size()) && hist_[static_cast<size_t>(h.end + 1)] == id) {
++        res.push_back({h.end + 1, std::min(h.len + 1, kLenMax)});
++      }
++    }
++    return res;
++  }
++
++  void fill_row(const DFlashLattice& lat, const DrawnTreeOptions& opt, int depth, int pred,
++                const std::vector<Match>& hits, Row& r) const {
++    r.depth = depth;
++
++    // The most recent of the longest matches predicts the next token.
++    int32_t len = 0;
++    int32_t n_hit = 0;
++    int32_t n_agree = 0;
++    int32_t next = -1;
++    if (opt.suffix) {
++      for (const auto& h : hits) {
++        if (h.len > len) {
++          len = h.len;
++          next = hist_[static_cast<size_t>(h.end + 1)];
++        }
++      }
++      if (len < 2) len = 0;
++      for (const auto& h : hits) {
++        if (len > 0 && h.len >= std::min(len, 4)) {
++          ++n_hit;
++          n_agree += hist_[static_cast<size_t>(h.end + 1)] == next ? 1 : 0;
++        }
++      }
++    }
++    const float agree = n_hit ? static_cast<float>(n_agree) / static_cast<float>(n_hit) : 0.0f;
++    const float f_len = std::log1p(static_cast<float>(len));
++    const float f_hit = std::log1p(static_cast<float>(n_hit));
++    const float f_len8 = len >= 8 ? 1.0f : 0.0f;
++    const float f_len32 = len >= 32 ? 1.0f : 0.0f;
++
++    if (depth >= lat.n_pos) {
++      if (len > 0) {
++        const float x[6] = {f_len, f_len8, f_len32, agree, f_hit, opt.entropy};
++        float y = 0.0f;
++        net_eval(kNetSuffix, x, &y);
++        r.n = 1;
++        r.ids[0] = next;
++        r.p[0] = sigmoid(y);
++        r.q[0] = 1.0f;
++        r.rest = 1.0f - r.p[0];
++      }
++      return;
++    }
++
++    // Log-softmax of the selector scores, averaged over the predecessors if the own one is not in the lattice
++    const int K = lat.top_k;
++    float ls[kMaxCand];
++    const float inv_t = 1.0f / std::max(opt.temp, 1e-3f);
++    auto score = [&](int j, int k) { return std::log(std::max(lat.cond[depth][j][k], 1e-30f)) * inv_t; };
++    for (int k = 0; k < K; ++k) {
++      r.ids[k] = lat.ids[depth][k];
++      if (r.ids[k] < 0) {
++        ls[k] = -70.0f * inv_t;
++        r.used[k] = true;
++      } else if (pred >= 0) {
++        ls[k] = score(pred, k);
++      } else {
++        ls[k] = 0.0f;
++        const int n_prev = depth == 0 ? 1 : K;
++        for (int j = 0; j < n_prev; ++j) ls[k] += score(j, k) / static_cast<float>(n_prev);
++      }
++    }
++    const float ls_max = *std::max_element(ls, ls + K);
++    float sum = 0.0f;
++    for (int k = 0; k < K; ++k) sum += std::exp(ls[k] - ls_max);
++    for (int k = 0; k < K; ++k) ls[k] -= ls_max + std::log(sum);
++
++    float top1 = -99.0f;
++    float top2 = -99.0f;
++    float ent = 0.0f;
++    int i_next = -1;
++    for (int k = 0; k < K; ++k) {
++      ent -= ls[k] * std::exp(ls[k]);
++      if (ls[k] > top1) {
++        top2 = top1;
++        top1 = ls[k];
++      } else {
++        top2 = std::max(top2, ls[k]);
++      }
++      if (len > 0 && r.ids[k] == next) i_next = k;
++    }
++
++    const float x[15] = {
++        static_cast<float>(depth) / 15.0f, std::log1p(static_cast<float>(depth)), depth == 0 ? 1.0f : 0.0f,
++        pred >= 0 ? 1.0f : 0.0f, f_len, f_len8, f_len32, agree, f_hit, i_next >= 0 ? 1.0f : 0.0f,
++        std::max(i_next >= 0 ? ls[i_next] : -10.0f, -10.0f) / 5.0f, top1, top2 / 5.0f, ent, opt.entropy,
++    };
++
++    const bool extra = len > 0 && i_next < 0;
++    r.n = K + (extra ? 1 : 0);
++    if (extra) r.ids[K] = next;
++
++    // Outputs: log scale of the scores, bonus of the suffix candidate in the lattice, logit of one outside, logit of the rest
++    for (const int net : {static_cast<int>(kNetP), static_cast<int>(kNetQ)}) {
++      float y[4];
++      net_eval(net, x, y);
++      float* o = net == kNetP ? r.p : r.q;
++      for (int k = 0; k < K; ++k) o[k] = ls[k] * std::exp(y[0]) + (k == i_next ? y[1] : 0.0f);
++      if (extra) o[K] = y[2] - 3.0f;
++      float rest = net == kNetP ? y[3] - 2.0f : -1e30f;
++      const float m = std::max(*std::max_element(o, o + r.n), rest);
++      rest = std::exp(rest - m);
++      float z = rest;
++      for (int k = 0; k < r.n; ++k) z += o[k] = std::exp(o[k] - m);
++      for (int k = 0; k < r.n; ++k) o[k] /= z;
++      if (net == kNetP) {
++        r.rest = rest / z;
++      } else {
++        // Cut the tail like the truncation samplers of the target do.
++        const float lo = opt.q_min * (*std::max_element(o, o + r.n));
++        z = 0.0f;
++        for (int k = 0; k < r.n; ++k) z += o[k] = (o[k] < lo || r.ids[k] < 0) ? 0.0f : o[k];
++        for (int k = 0; k < r.n; ++k) o[k] /= z;
++      }
++    }
++    // A fixed stop token gains nothing: the residual draw returns it anyway. It may still be drawn.
++    for (int k = 0; k < r.n; ++k) {
++      if (r.ids[k] < 0 || (opt.is_stop_tok && *opt.is_stop_tok && (*opt.is_stop_tok)(r.ids[k]))) r.used[k] = true;
++    }
++  }
++
++  // P(candidate `k` is accepted when it is drawn)
++  static float p_accept(const DrawnTreeOptions& opt, const Row& r, int k) {
++    const float p_max = *std::max_element(r.p, r.p + r.n);
++    const float x[8] = {lg(r.q[k]), lg(r.p[k]), lg(p_max), lg(r.rest), static_cast<float>(r.depth) / 15.0f,
++                        r.depth == 0 ? 1.0f : 0.0f, opt.entropy, 0.0f};
++    float y = 0.0f;
++    net_eval(kNetAccept, x, &y);
++    return sigmoid(y);
++  }
++
++  // P(the drawn candidate `d` is rejected and the residual draw is `c`)
++  static float p_residual(const Row& r, int d, int c, float acc) {
++    const float x[8] = {lg(1.0f - acc), lg(r.p[c]), lg(r.q[c]), lg(r.p[d]), lg(r.q[d]), lg(r.rest),
++                        static_cast<float>(r.depth) / 15.0f, 0.0f};
++    float y = 0.0f;
++    net_eval(kNetResidual, x, &y);
++    return sigmoid(y);
++  }
++
++  template <typename U01>
++  void build_impl(const DFlashLattice& lat, int32_t root_tok, const DrawnTreeOptions& opt, U01&& u01,
++                  DrawnTree& out) const {
++    // Possible next children by their chance of being reached. `cand = -1`: the draw, made when it is popped.
++    struct Entry {
++      float value;
++      int node;
++      int cand;
++      bool operator<(const Entry& o) const { return value < o.value; }
++    };
++    std::priority_queue<Entry> queue;
++    std::vector<Row> rows;
++    std::vector<std::vector<Match>> hits;
++    std::vector<float> reach;
++    std::vector<int> depth;
++    const int n_max = std::clamp(opt.n_nodes, 1, engine::kMaxSpecWindow);
++    rows.reserve(static_cast<size_t>(n_max));
++
++    auto push_next = [&](int v) {
++      const Row& r = rows[static_cast<size_t>(v)];
++      if (r.n == 0) return;
++      const float rv = reach[static_cast<size_t>(v)];
++      if (r.draw && r.drawn < 0) {
++        float acc = 0.0f;
++        for (int k = 0; k < r.n; ++k) {
++          if (r.q[k] > 0.0f) acc += r.q[k] * p_accept(opt, r, k);
++        }
++        queue.push({rv * acc, v, -1});
++        return;
++      }
++      int best = -1;
++      for (int k = 0; k < r.n; ++k) {
++        if (!r.used[k] && (best < 0 || r.p[k] > r.p[best])) best = k;
++      }
++      if (best >= 0 && r.p[best] > 0.0f) {
++        queue.push({rv * (r.drawn >= 0 ? p_residual(r, r.drawn, best, r.acc) : r.p[best]), v, best});
++      }
++    };
++
++    auto add = [&](int32_t id, int parent, int pred, float value, int32_t drawn_row) {
++      const int v = static_cast<int>(out.tree.tokens.size());
++      out.tree.tokens.push_back(id);
++      out.tree.parent.push_back(parent);
++      out.drawn_row.push_back(drawn_row);
++      out.pred.push_back(parent < 0 ? 1.0f : value / std::max(reach[static_cast<size_t>(parent)], 1e-9f));
++      depth.push_back(parent < 0 ? 0 : depth[static_cast<size_t>(parent)] + 1);
++      reach.push_back(value);
++      rows.emplace_back();
++      const bool stop = parent >= 0 && opt.is_stop_tok && *opt.is_stop_tok && (*opt.is_stop_tok)(id);
++      hits.push_back(!opt.suffix || stop ? std::vector<Match>()
++                                         : (parent < 0 ? match_root() : match_child(hits[static_cast<size_t>(parent)], id)));
++      if (stop || depth.back() >= opt.depth_max) return;
++      Row& r = rows.back();
++      fill_row(lat, opt, depth.back(), pred, hits.back(), r);
++      int support = 0;
++      for (int k = 0; k < r.n; ++k) support += r.q[k] > 0.0f ? 1 : 0;
++      r.draw = r.n > 1 && support > 1;
++      push_next(v);
++    };
++
++    add(root_tok, -1, 0, 1.0f, -1);
++    double cum = 1.0;
++    int n_cap = opt.force_rows >= 2 ? std::min(opt.force_rows, n_max) : n_max;
++    while (static_cast<int>(out.tree.tokens.size()) < n_cap && !queue.empty()) {
++      const Entry e = queue.top();
++      const int n = static_cast<int>(out.tree.tokens.size());
++      // Grow by 8 more rows only when they are worth their time. Decided before the next node is drawn.
++      if (n % 8 == 0 && opt.force_rows < 2 && opt.round_cost_ms) {
++        const double now_ms = std::max(1.0, opt.round_cost_ms(n));
++        const double more_ms = std::max(0.0, opt.round_cost_ms(std::min(n + 8, n_cap)) - now_ms);
++        if (6.0 * static_cast<double>(e.value) / cum <= more_ms / now_ms) break;
++      }
++      queue.pop();
++
++      const size_t u = static_cast<size_t>(e.node);
++      float value = e.value;
++      int k = e.cand;
++      int32_t drawn_row = -1;
++      if (k < 0) {
++        double x = u01();
++        const Row& r = rows[u];
++        for (int i = 0; i < r.n; ++i) {
++          if (r.q[i] <= 0.0f) continue;
++          k = i;
++          x -= static_cast<double>(r.q[i]);
++          if (x < 0.0) break;
++        }
++        rows[u].drawn = k;
++        rows[u].acc = p_accept(opt, rows[u], k);
++        value = reach[u] * rows[u].acc;
++        drawn_row = static_cast<int32_t>(out.q_ids.size() / DrawnTree::kRowWidth);
++        for (int i = 0; i < DrawnTree::kRowWidth; ++i) {
++          const bool in = i < r.n && r.q[i] > 0.0f;
++          out.q_ids.push_back(in ? r.ids[i] : -1);
++          out.q_probs.push_back(in ? r.q[i] : 0.0f);
++        }
++      }
++      rows[u].used[k] = true;
++      const int32_t id = rows[u].ids[k];
++      // A token outside of the lattice has no scores for its successors.
++      const int pred = (depth[u] < lat.n_pos && k < lat.top_k) ? k : -1;
++      cum += static_cast<double>(value);
++      add(id, e.node, pred, value, drawn_row);
++      push_next(e.node);
++    }
++    out.expected_tau = cum;
++  }
++
++  std::vector<int32_t> hist_;
++  std::vector<int32_t> prev_;  // Previous position with the same token
++  std::vector<int32_t> last_;  // Last position of each token
++};
++
++}  // namespace axd::spec
+diff --git a/src/spec/drawn_tree_model.inc b/src/spec/drawn_tree_model.inc
+new file mode 100644
+index 0000000..1950e14
+--- /dev/null
++++ b/src/spec/drawn_tree_model.inc
+@@ -0,0 +1,79 @@
++.285f,-.019f,-.393f,-.564f,-.155f,-.151f,.618f,1.502f,.081f,-.221f,-.073f,-.592f,-.362f,-.155f,-.638f,.26f,-.051f,.709f,
++.14f,-.285f,.104f,-.844f,-.172f,-.27f,.269f,-.121f,-.479f,-.628f,-.711f,-.771f,.311f,.1f,.946f,.401f,-.748f,-1.397f,
++-.332f,.482f,.06f,-.066f,.26f,-.717f,-.62f,-.886f,-.942f,-.25f,-.349f,.345f,-.3f,-.039f,.478f,.482f,1.22f,.375f,.273f,
++.137f,-.454f,.061f,-.434f,-.753f,-.601f,.006f,-.247f,-1.321f,-.031f,-.074f,.124f,.586f,-.007f,.387f,-.581f,1.544f,.227f,
++1.643f,1.116f,.494f,.471f,-.164f,-.666f,-.101f,-.209f,-.005f,.942f,-.118f,-.333f,.322f,.354f,.068f,.705f,.041f,.095f,
++-.016f,.217f,.788f,-.84f,-1.196f,.227f,.298f,-.679f,-.337f,-.254f,-.526f,-.365f,-.521f,-.557f,-.264f,-.137f,-.696f,
++-.78f,.224f,-.019f,-.61f,-.454f,1.071f,.479f,-.328f,.146f,-.052f,.541f,.233f,.076f,.358f,.377f,.127f,-.498f,.476f,.212f,
++-1.664f,-.349f,-1.275f,-.867f,.215f,-.356f,-.047f,-.151f,.156f,-.365f,-.065f,.474f,.218f,.089f,-.207f,1.772f,-.307f,
++-.441f,-.362f,-.233f,-.231f,-.144f,.154f,-.055f,-.117f,-.15f,1.779f,.2f,.004f,-.799f,-1.123f,-.204f,.029f,-.01f,-.825f,
++-.204f,-.511f,.099f,.475f,-.14f,-.232f,-.241f,.066f,.266f,.389f,1.632f,.227f,-1.658f,.649f,.106f,-.036f,.24f,-.742f,
++-.379f,-.589f,.31f,1.08f,.373f,-.245f,-.113f,-.775f,.114f,.324f,.63f,-.21f,-.332f,-.559f,.538f,-.806f,-.277f,.293f,
++-.325f,-.088f,-.1f,-1.236f,.159f,-.069f,.492f,.619f,-.417f,.025f,.58f,-.511f,-.199f,-.247f,-.165f,-.059f,.093f,.234f,
++.492f,-1.284f,.764f,-.252f,.226f,.369f,.169f,.106f,-.498f,.35f,-.419f,.399f,-.177f,.009f,.238f,.121f,.23f,.602f,-.004f,
++-.488f,-.175f,-.193f,-.378f,.11f,.105f,.517f,-.546f,-.863f,-.226f,.106f,.631f,.095f,-.149f,-.292f,-.415f,.641f,.18f,
++.407f,-.365f,-.569f,-.285f,.232f,.32f,-.504f,-.389f,-.161f,-.461f,-.031f,-.022f,-.62f,-.008f,.033f,.253f,-.438f,-.065f,
++.239f,-.441f,-.234f,-.385f,.078f,.404f,-1.146f,-.52f,-.193f,-.413f,.083f,-.173f,.367f,.006f,.548f,-.012f,-.048f,-.093f,
++-.083f,.028f,.243f,-.202f,.097f,-.533f,-1.923f,-.066f,-.371f,-.041f,-1.232f,-.157f,.033f,.179f,-.247f,-.074f,-.442f,
++-.414f,-.304f,.409f,-.207f,-1.538f,-.822f,-.439f,.272f,-.142f,.544f,-.08f,-.277f,1.126f,.245f,-.143f,.168f,-1.362f,
++.212f,.373f,.943f,.362f,-.275f,-.91f,-1.13f,-.319f,-.292f,.084f,1.571f,-.291f,.427f,-.233f,-.684f,-.162f,.792f,-.057f,
++-.135f,.034f,-.535f,-.202f,.639f,.119f,.528f,-.159f,.481f,.061f,-1.077f,-.407f,1.127f,-.008f,.518f,.155f,.125f,-.323f,
++.186f,-.924f,-.312f,-.4f,-.441f,.038f,-.229f,.421f,-.455f,.608f,-.996f,.127f,-.842f,.303f,-.028f,-.439f,-.569f,.213f,
++.848f,.925f,-.277f,.091f,.087f,.846f,-.336f,-.214f,-.155f,.134f,-.074f,.169f,.1f,.137f,-.044f,-.06f,.152f,.504f,.398f,
++-.084f,.108f,.128f,-.095f,-.13f,.146f,-.044f,.052f,-.151f,.171f,.029f,.096f,.676f,.31f,-.527f,.257f,.235f,-.054f,-.334f,
++.591f,-.249f,.488f,-.097f,.419f,-.703f,-.335f,-.355f,.586f,.199f,-.451f,-.454f,.753f,.513f,-.609f,-.332f,.376f,.575f,
++-.523f,-.401f,.325f,.256f,1.409f,-.422f,.518f,-.596f,.48f,-.396f,.721f,-.375f,-.155f,-.403f,.385f,.294f,-.689f,-.597f,
++.186f,.172f,-.275f,-.819f,.466f,-.284f,-.32f,-.423f,-.297f,.58f,.293f,-.107f,.26f,.36f,-.363f,-.649f,.107f,-.423f,.189f,
++-.021f,-.206f,.613f,-.109f,.288f,-.181f,-.044f,-.585f,-.77f,.079f,-.267f,.228f,.149f,-.048f,-.352f,-.016f,.274f,1.45f,
++.191f,-.382f,-.594f,-1.231f,-.074f,-.236f,.192f,-.219f,.195f,-.284f,.61f,-.426f,-.384f,.145f,.866f,-.333f,.193f,-.532f,
++-.914f,.011f,-.183f,-.471f,-.201f,-.245f,-.232f,-.271f,-.074f,-.257f,.294f,-1.207f,.026f,.082f,-.46f,1.28f,-.216f,.5f,
++-.56f,-.032f,.102f,.769f,.579f,.161f,.397f,-.086f,-1.121f,.242f,.068f,.081f,1.341f,.175f,1.377f,.874f,.05f,.026f,.699f,
++.411f,.161f,.087f,.531f,-.441f,-.312f,.676f,.343f,.106f,.248f,-.484f,-1.441f,.297f,-.486f,-.065f,-.379f,-.05f,.379f,
++-.838f,-1.008f,-.416f,.198f,-.073f,.758f,-.249f,.477f,-.458f,.281f,.097f,.66f,.407f,-.275f,-.08f,-.509f,-1.089f,-.084f,
++.226f,.856f,1.458f,.196f,.1f,-.121f,.292f,-.144f,-.444f,-.197f,-.327f,-.254f,.436f,1.098f,.28f,.027f,-.546f,-1.801f,
++.064f,.308f,.45f,-.047f,.079f,-.32f,.749f,-.091f,.112f,.261f,.801f,-1.142f,-1.354f,-.25f,-.179f,-.667f,-.14f,-.432f,
++.034f,-.841f,-.025f,-.511f,.088f,-.261f,.507f,.935f,.005f,.015f,-.009f,-1.176f,.11f,-.114f,-.019f,-.03f,-.264f,-.956f,
++-1.131f,-.508f,-.106f,.374f,1.237f,-.056f,-.062f,-.625f,-1.356f,-.143f,.248f,.025f,-.326f,-.129f,-.397f,.436f,-.444f,
++-.14f,-.027f,.93f,-.515f,.486f,.042f,-1.439f,-.495f,-.387f,-.972f,-.124f,-.347f,-.437f,-.145f,.271f,.274f,-.532f,-.807f,
++-.033f,.174f,.434f,1.847f,.033f,-.856f,.225f,.156f,.204f,.178f,-.482f,-.397f,-.234f,.587f,.785f,.226f,.112f,-.389f,
++-1.9f,.117f,.258f,.334f,.268f,.087f,-.065f,.411f,-.009f,-.056f,.511f,-.107f,-.111f,-.302f,-.106f,-1.24f,-.11f,.41f,
++-.145f,.106f,.533f,.326f,1.133f,-.521f,-.635f,.065f,.981f,.269f,-.071f,.435f,-1.232f,.097f,.844f,.063f,.141f,-.724f,
++-.332f,-.013f,-.223f,-.026f,.793f,-.471f,.444f,.564f,.194f,-.761f,1.345f,.195f,.071f,.327f,.322f,-.077f,.07f,.357f,.23f,
++.009f,-1.035f,.634f,-.059f,-.492f,.061f,1.475f,1.821f,.877f,.06f,.3f,.498f,.487f,-.663f,-.289f,.307f,1.146f,-.139f,
++-.32f,-.37f,-1.152f,-.076f,-.358f,-.485f,-.165f,-.004f,.205f,.182f,.101f,-.102f,-.173f,.9f,-.7f,-.824f,.288f,-.22f,
++-1.31f,-.37f,-.716f,-.381f,-.542f,-.407f,-.532f,-.583f,-.062f,.58f,-.453f,-.015f,.62f,-.575f,-.787f,.896f,.141f,-.275f,
++-.061f,-.07f,.62f,1.082f,.079f,.101f,-.349f,-.082f,-.224f,.272f,-.096f,-1.993f,-.295f,-1.565f,-.917f,-.161f,-.244f,
++-.205f,-.146f,.236f,-.114f,.818f,.225f,-.294f,-.261f,-.659f,-.565f,1.171f,-.011f,-.518f,.237f,-.799f,.022f,.209f,-.463f,
++-.169f,.204f,1.405f,-.027f,-.132f,-.535f,-1.476f,-.144f,.091f,-.2f,-.192f,-.084f,-.237f,.253f,.869f,.355f,-.296f,-.282f,
++-.152f,.043f,-.906f,.771f,.348f,.512f,.913f,.354f,-.642f,.963f,.959f,.256f,-.416f,-.514f,.404f,.64f,.247f,.645f,-.233f,
++.95f,.47f,-.04f,-.144f,-.039f,.026f,-.109f,-.125f,.133f,.187f,-.108f,.068f,-.118f,.17f,.043f,-.28f,-.176f,-.057f,.2f,
++.214f,.112f,-.052f,-.045f,-.325f,.204f,-.6f,-.216f,.774f,.462f,1.405f,.57f,.551f,-.977f,-.705f,-.189f,-.475f,-.205f,
++.618f,-.605f,-.495f,-.327f,.706f,.424f,-.327f,-.605f,.698f,-.414f,1.009f,-.284f,-.501f,-.668f,.624f,.814f,.23f,.544f,
++.586f,-.653f,-.714f,-.653f,-.603f,-.793f,.741f,-.593f,-.494f,-.549f,.599f,.754f,-.549f,-.804f,.308f,-.78f,.342f,-.58f,
++-1.043f,-.585f,-.143f,-.569f,.303f,1.626f,-.106f,-.078f,.094f,-.211f,-1.236f,-.383f,.374f,.844f,.996f,-.507f,.299f,
++.009f,-.417f,-.183f,.885f,.798f,.403f,-1.491f,-.111f,.456f,.172f,.892f,-.067f,-.504f,.224f,.129f,.155f,.144f,.145f,
++.448f,-.008f,-.628f,-.132f,.052f,.297f,-.246f,-.298f,.069f,.12f,.881f,-.308f,-.109f,-.211f,.034f,.25f,.3f,.096f,.043f,
++-.015f,.024f,-.031f,.458f,-.23f,-.016f,-.94f,-1.626f,-2.914f,.204f,-.446f,.168f,.051f,.427f,-.094f,-.15f,.022f,.24f,
++-.163f,-.063f,-.214f,.043f,-1.057f,.196f,.09f,-.096f,.148f,-.015f,.024f,-.418f,.069f,-.559f,.129f,.368f,.326f,-.252f,
++.294f,-.186f,.019f,-.995f,-1.514f,.226f,-.036f,-.473f,-.492f,.568f,1.219f,-1.019f,-.159f,-.121f,.073f,-.115f,-.002f,
++.001f,-2.864f,-3.351f,-5.978f,.816f,-.221f,.203f,-.291f,1.147f,-.683f,-1.257f,-1.973f,.406f,-.029f,.137f,.028f,.598f,
++.09f,.712f,.522f,.149f,-.026f,.574f,.065f,.009f,-1.726f,.215f,-.329f,.003f,.979f,-.651f,-.109f,-.721f,2.022f,-1.085f,
++.322f,.378f,-.26f,-.195f,.617f,-.418f,.659f,1.069f,1.315f,-.338f,.032f,-.082f,-.283f,-.641f,-1.024f,-.27f,.832f,.378f,
++.578f,.26f,.227f,-1.008f,.696f,-.822f,1.466f,.998f,.449f,.907f,-1.015f,-.887f,-.749f,-.748f,1.029f,.127f,-1.16f,-.001f,
++.357f,-.508f,-.501f,-.904f,-1.827f,-.397f,.226f,.802f,-.478f,.458f,.709f,-.003f,.234f,.187f,.047f,-.351f,.196f,.479f,
++-.309f,-.378f,-.349f,.046f,-.316f,-.382f,.133f,.01f,.123f,-.148f,-.187f,-.181f,-.15f,.03f,-.139f,-.183f,.471f,.208f,
++.953f,-.083f,.221f,-.341f,-.373f,.272f,-.098f,.221f,1.124f,-.176f,-.064f,-.573f,-.476f,.102f,.138f,.07f,.677f,-.232f,
++-.156f,.021f,.121f,-.138f,-.087f,.155f,.162f,.032f,.197f,.488f,.327f,-.403f,.172f,.231f,1.025f,.023f,-.325f,-.392f,
++-.516f,.182f,-.218f,-.348f,-.147f,-.136f,-.511f,-.273f,-.038f,.296f,.2f,.385f,.247f,-.029f,-.102f,.086f,.03f,-.349f,
++-.211f,.034f,-.05f,.492f,-.008f,-.166f,.117f,.126f,-.386f,-.126f,-.794f,-.266f,-1.376f,-.267f,.544f,-1.001f,.902f,.378f,
++.556f,.168f,.73f,-.18f,-.444f,.607f,-.827f,.144f,.343f,-.144f,.316f,.432f,.369f,-.041f,.014f,-.241f,-.488f,.084f,-.044f,
++-.288f,-.023f,-.041f,-.035f,-.222f,-.746f,.098f,-.079f,.564f,.277f,-.204f,-.106f,-.125f,.4f,.17f,.505f,.497f,.268f,
++.191f,.863f,.349f,.022f,.217f,-.04f,-.077f,-.051f,-.097f,-.129f,.305f,-.797f,-.547f,.369f,.316f,.856f,.302f,.456f,
++-.395f,.579f,.412f,-.391f,.396f,.588f,-.896f,-.193f,-.009f,-.09f,-.263f,.584f,1.147f,.419f,-.102f,.361f,.11f,-.068f,
++-.126f,.526f,.178f,.015f,.015f,.756f,-1.036f,.262f,-.28f,-.149f,.083f,.455f,-1.028f,.126f,-.207f,-.287f,-.216f,.576f,
++-.392f,.009f,1.447f,-.362f,.425f,.345f,.731f,-1.646f,-.158f,.199f,-.025f,.19f,-.861f,.036f,-.113f,.06f,-.045f,-.054f,
++1.188f,-.02f,.052f,-.638f,-.152f,.063f,.096f,.068f,.472f,-.012f,-.145f,-.347f,-1.298f,-.173f,.646f,-.18f,.031f,-.307f,
++-1.706f,-.091f,-.417f,-.009f,.283f,.281f,.007f,-1.36f,-.05f,.172f,.365f,-.352f,.395f,.028f,.384f,-.096f,.143f,.477f,
++-.643f,-.03f,-.172f,.723f,.312f,.102f,.256f,.639f,-.003f,.766f,.495f,-.15f,-.301f,-.196f,.195f,-1.459f,-.421f,-.252f,
++.936f,.741f,.923f,-.118f,-1.218f,.357f,1.751f,2.453f,.854f,-.891f,.484f,.894f,-.136f,1.545f,.377f,-.498f,-.244f,-.746f,
++-.596f,-.474f,.627f,-.549f,-1.447f,-.508f,-.712f,.9f,-.337f,-.111f,.682f,.002f,
+diff --git a/src/spec/speculative.cpp b/src/spec/speculative.cpp
+index e4447eb..469cf65 100644
+--- a/src/spec/speculative.cpp
++++ b/src/spec/speculative.cpp
+@@ -1,4 +1,5 @@
+ #include "spec/speculative.h"
++#include "spec/drawn_tree.h"
+ #include "spec/lattice_tree.h"
+ 
+ #include <algorithm>
+@@ -505,6 +506,12 @@ void build_dedup_sparse_sub(const int32_t* sparse_ids_row, const float* sparse_p
+   }
+ }
+ 
++// What verification saw, for the draft tree policy (never fed back into the same round).
++struct VerifyRowTrace {
++  std::array<float, engine::kMaxSpecWindow> p_max{};   // Per row: largest target probability
++  std::array<float, engine::kMaxSpecWindow> accept{};  // Per child of a visited node: exact chance to be accepted, else -1
++};
++
+ void verify_specinfer_tree_sample_gpu(engine::HybridDenseEngine& target,
+                                       const engine::TreeWindow& tree,
+                                       int V,
+@@ -525,7 +532,8 @@ void verify_specinfer_tree_sample_gpu(engine::HybridDenseEngine& target,
+                                       std::vector<float>& p_fallback,
+                                       std::vector<int32_t>& accepted_nodes,
+                                       int32_t& bonus_tok,
+-                                      float* edge_prob_out = nullptr) {
++                                      float* edge_prob_out = nullptr,
++                                      VerifyRowTrace* trace = nullptr) {
+   accepted_nodes.clear();
+   accepted_nodes.push_back(0);
+   bonus_tok = -1;
+@@ -556,6 +564,12 @@ void verify_specinfer_tree_sample_gpu(engine::HybridDenseEngine& target,
+   if (edge_prob_out) {
+     for (int c = 1; c < M; ++c) edge_prob_out[c] = stats.edge_prob[c - 1];
+   }
++  if (trace) {
++    trace->accept.fill(-1.0f);
++    for (int m = 0; m < M; ++m) {
++      trace->p_max[static_cast<size_t>(m)] = stats.row_Z[m] > 1e-30 ? static_cast<float>(1.0 / stats.row_Z[m]) : 1.0f;
++    }
++  }
+ 
+   std::uniform_real_distribution<double> u01(0.0, 1.0);
+   int cur_node = 0;
+@@ -582,6 +596,26 @@ void verify_specinfer_tree_sample_gpu(engine::HybridDenseEngine& target,
+         det_children.push_back(c);
+       }
+     }
++    if (trace) {
++      auto q_of = [&](int32_t tok) {
++        double q_tok = 0.0;
++        if (stoch_child >= 0 && sparse_ids && sparse_probs) {
++          const size_t sb = static_cast<size_t>(node_stoch_step[stoch_child]) * static_cast<size_t>(sel_top_k);
++          for (int j = 0; j < sel_top_k; ++j) {
++            if (sparse_ids[sb + j] == tok) q_tok += sparse_probs[sb + j];
++          }
++        }
++        return static_cast<float>(q_tok);
++      };
++      if (stoch_child >= 0) {
++        const float qd = q_of(tree.tokens[static_cast<size_t>(stoch_child)]);
++        trace->accept[static_cast<size_t>(stoch_child)] = qd > 0.0f ? std::min(1.0f, stats.edge_prob[stoch_child - 1] / qd) : 1.0f;
++      }
++      for (int dc : det_children) {
++        trace->accept[static_cast<size_t>(dc)] =
++            std::max(0.0f, stats.edge_prob[dc - 1] - q_of(tree.tokens[static_cast<size_t>(dc)]));
++      }
++    }
+ 
+     int accepted_child = -1;
+     bool resid_valid = true;
+@@ -1176,6 +1210,17 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+   const bool det_draft = greedy || pointmass;
+   const bool use_lattice = lattice_env && det_draft && dflash2_sparse && !has_grammar && !use_logit_mods &&
+                            !(greedy && (cfg.relax_r > 0.0f || cfg.relax_r_prose > 0.0f));
++  // `AXD_SPEC_TREE=1`: at `T > 0`, verify a tree whose first child per node is drawn from `q` (`drawn_tree.h`).
++  static const bool drawn_tree_env = [] {
++    const char* e = getenv_axd_or_vxd("AXD_SPEC_TREE", "VXD_SPEC_TREE");
++    return e && std::atoi(e) != 0;
++  }();
++  // `AXD_SPEC_TREE_ROWS=n`: fixed tree size instead of deciding by cost (measurements).
++  static const int drawn_tree_rows = [] {
++    const char* e = getenv_axd_or_vxd("AXD_SPEC_TREE_ROWS", "VXD_SPEC_TREE_ROWS");
++    return e ? std::atoi(e) : 0;
++  }();
++  const bool use_drawn_tree = drawn_tree_env && !det_draft && use_gpu_spec_sample && dflash2_sparse && !has_grammar;
+   const int M_cap = std::clamp(cfg.window_size, 1, engine::kMaxSpecWindow);
+   std::mt19937_64 rng(cfg.seed);
+   std::unordered_map<int32_t, int> gen_counts;
+@@ -1341,6 +1386,14 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+   DFlashLattice lattice;
+   LatticeTree lat_tree;
+   std::array<float, engine::kMaxSpecWindow> edge_probs{};
++  DrawnTreeBuilder tree_builder;
++  DrawnTree drawn_tree;
++  VerifyRowTrace verify_trace;
++  std::array<float, 8> target_entropy{};  // Last tokens, ring
++  int n_target_entropy = 0;
++  std::array<std::array<double, 4>, 2> dt_cal{};  // [drawn, fixed]: visited, predicted, exact, hits
++  const std::function<bool(int32_t)> stop_fn = is_stop_tok;
++  if (use_drawn_tree) tree_builder.reset(prompt);
+   if (use_lattice) {
+     ngrams.reset(prompt);
+     auto& reg = draft_calibrator_registry();
+@@ -1436,6 +1489,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+     int dflash2_early_reject_leaf = -1;
+     int dflash2_early_reject_step = -1;
+     bool lattice_round = false;
++    bool drawn_round = false;
+ 
+     if (win_budget > 1 && (dflash_drafter != nullptr || companion_drafter != nullptr || M_cap > 1)) {
+       if (dflash_drafter && dflash2_sparse) {
+@@ -1485,7 +1539,41 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+           lattice_round = true;
+         }
+ 
+-        if (tree.tokens.size() <= 1 && !lattice_round) {
++        if (tree.tokens.size() <= 1 && use_drawn_tree) {
++          const int df_run_sz = dflash_drafter->block_size();
++          const bool short_head = prose_now && (prose_rounds_seen >= 2) && (recent_tau_ema < 4.5);
++          dflash_drafter->propose_block(cur_tok, df_run_sz, spec_trace ? df_toks.data() : nullptr, /*logits_out=*/nullptr,
++                                        /*temperature=*/0.0f, /*rng_seed=*/0ULL,
++                                        spec_trace ? df_sparse_ids.data() : nullptr, nullptr,
++                                        spec_trace ? &df_prop : nullptr,
++                                        short_head ? std::min(8, df_run_sz - 1) : 0, &lattice);
++          dflash_ran_this_round = true;
++          dflash_ingest_pending = false;
++          if (lattice.n_pos > 0) {
++            const double draft_ms = std::max(0.5, dflash_drafter->last_propose_ms());
++            DrawnTreeOptions topt;
++            topt.n_nodes = win_budget;
++            topt.temp = cfg.temperature;
++            topt.is_stop_tok = &stop_fn;
++            topt.round_cost_ms = [&](int rows) { return bucket_ewma.estimate_ms(rows) + draft_ms + 0.8; };
++            topt.force_rows = drawn_tree_rows >= 2 ? drawn_tree_rows : bucket_ewma.probe_rows(win_budget);
++            if (n_target_entropy > 0) {
++              const int n = std::min(n_target_entropy, 8);
++              float sum = 0.0f;
++              for (int i = 0; i < n; ++i) sum += target_entropy[static_cast<size_t>(i)];
++              topt.entropy = sum / static_cast<float>(n);
++            }
++            drawn_tree = tree_builder.build(lattice, cur_tok, topt, [&] {
++              return std::uniform_real_distribution<double>(0.0, 1.0)(rng);
++            });
++            tree = drawn_tree.tree;
++            for (size_t i = 0; i < drawn_tree.drawn_row.size(); ++i) node_stoch_step[i] = drawn_tree.drawn_row[i];
++            primary_chain_len = static_cast<int>(tree.tokens.size()) - 1;
++            drawn_round = true;
++          }
++        }
++
++        if (tree.tokens.size() <= 1 && !lattice_round && !drawn_round) {
+           tree.tokens.clear();
+           tree.parent.clear();
+           // Always run DFlash-2's 5 bidirectional layers at native `q_len = 16` (100% training parity!).
+@@ -2236,6 +2324,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+       }
+       suffix_drafter.append(cur_tok);
+       if (use_lattice) ngrams.append(cur_tok);
++      if (use_drawn_tree) tree_builder.append(cur_tok);
+       prev_root_tok = cur_tok;
+       cur_tok = nxt;
+       res.tokens.push_back(cur_tok);
+@@ -2269,7 +2358,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+                          want_top20 ? node_top20.data() : nullptr,
+                          keep_dev_logits);
+     const auto tv1 = std::chrono::steady_clock::now();
+-    if (!use_lattice || !bucket_ewma.skip_warmup(M)) {
++    if (!(use_lattice || use_drawn_tree) || !bucket_ewma.skip_warmup(M)) {
+       bucket_ewma.observe(M, std::chrono::duration<double, std::milli>(tv1 - tv0).count());
+     }
+ 
+@@ -2390,9 +2479,9 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+             cfg.temperature,
+             cfg.min_p,
+             node_stoch_step.data(),
+-            dflash2_sparse ? df_sparse_ids.data() : nullptr,
+-            dflash2_sparse ? df_sparse_probs.data() : nullptr,
+-            sel_top_k,
++            drawn_round ? drawn_tree.q_ids.data() : (dflash2_sparse ? df_sparse_ids.data() : nullptr),
++            drawn_round ? drawn_tree.q_probs.data() : (dflash2_sparse ? df_sparse_probs.data() : nullptr),
++            drawn_round ? DrawnTree::kRowWidth : sel_top_k,
+             dflash2_early_reject_leaf,
+             dflash2_early_reject_step,
+             max_accept_draft,
+@@ -2404,7 +2493,8 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+             p_buf,
+             accepted_nodes,
+             bonus_tok,
+-            lattice_round ? edge_probs.data() : nullptr);
++            lattice_round ? edge_probs.data() : nullptr,
++            use_drawn_tree ? &verify_trace : nullptr);
+       } else {
+         verify_specinfer_tree_sample(
+             tree,
+@@ -2450,6 +2540,33 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+       ++lat_m_hist[static_cast<size_t>(TargetBucketEwma::bucket_idx(M))];
+     }
+ 
++    if (use_drawn_tree) {
++      for (int32_t nid : accepted_nodes) {
++        // Entropy of a `min_p`-cut distribution, estimated from its largest probability.
++        const float m = std::clamp(verify_trace.p_max[static_cast<size_t>(nid)], 1e-3f, 1.0f);
++        const float o = 1.0f - m;
++        const float h = -m * std::log(m) - (o > 1e-6f ? o * std::log(o / (1.0f + 4.0f * o)) : 0.0f);
++        target_entropy[static_cast<size_t>(n_target_entropy++ % 8)] = h;
++      }
++    }
++    if (drawn_round) {
++      if (spec_trace) {
++        for (int c = 1; c < M; ++c) {
++          const float y = verify_trace.accept[static_cast<size_t>(c)];
++          if (y < 0.0f) continue;
++          auto& cal = dt_cal[node_stoch_step[static_cast<size_t>(c)] >= 0 ? 0 : 1];
++          cal[0] += 1.0;
++          cal[1] += drawn_tree.pred[static_cast<size_t>(c)];
++          cal[2] += y;
++          cal[3] += std::find(accepted_nodes.begin(), accepted_nodes.end(), c) != accepted_nodes.end() ? 1.0 : 0.0;
++        }
++      }
++      lat_expected_sum += drawn_tree.expected_tau;
++      lat_actual_sum += static_cast<double>(accepted_nodes.size());
++      ++lat_rounds;
++      ++lat_m_hist[static_cast<size_t>(TargetBucketEwma::bucket_idx(M))];
++    }
++
+     // Harvest ALL M verified tree transitions (including rejected branches!) into TokenRecyclingCache!
+     if (recycling) {
+       uint8_t acc_flags[engine::kMaxSpecWindow] = {};
+@@ -2486,6 +2603,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+       const int32_t t_acc = tree.tokens[static_cast<size_t>(accepted_nodes[i])];
+       suffix_drafter.append(t_acc);
+       if (use_lattice) ngrams.append(t_acc);
++      if (use_drawn_tree) tree_builder.append(t_acc);
+       prev_root_tok = t_acc;
+     }
+ 
+@@ -2653,6 +2771,11 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+                  bucket_ewma.estimate_ms(24), bucket_ewma.estimate_ms(32),
+                  dflash_drafter ? dflash_drafter->last_propose_ms() : 0.0, draft_cal.slope(), draft_cal.bias());
+   }
++  if (spec_trace && use_drawn_tree && lat_rounds > 0) {
++    std::fprintf(stderr, "[DRAWN_TREE per round visited/pred/exact/hit: drawn %.2f %.2f %.2f %.2f | fixed %.2f %.2f %.2f %.2f]\n",
++                 dt_cal[0][0] / lat_rounds, dt_cal[0][1] / lat_rounds, dt_cal[0][2] / lat_rounds, dt_cal[0][3] / lat_rounds,
++                 dt_cal[1][0] / lat_rounds, dt_cal[1][1] / lat_rounds, dt_cal[1][2] / lat_rounds, dt_cal[1][3] / lat_rounds);
++  }
+   save_target_bucket_ewma(&target, bucket_ewma);
+   const auto tg1 = std::chrono::steady_clock::now();
+   res.gen_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
+-- 
+2.54.0.windows.1
+

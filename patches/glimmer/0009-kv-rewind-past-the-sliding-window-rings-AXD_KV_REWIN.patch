@@ -1,0 +1,430 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbstkddld <204386382+dbstkddld@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:00:00 +0900
+Subject: [PATCH] kv: rewind past the sliding-window rings (AXD_KV_REWIND)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/engine/engine_backend.h        |   5 ++
+ src/engine/fitq1_engine_backend.cu |  52 ++++++++++++
+ src/engine/hybrid_engine.cu        |  10 +++
+ src/engine/hybrid_engine.h         |   5 ++
+ src/spec/batch_scheduler.cpp       |  23 +++++-
+ src/spec/batch_scheduler.h         |   2 +
+ src/spec/dflash_drafter.cu         |  37 +++++++++
+ src/spec/dflash_drafter.h          |   5 ++
+ src/spec/kv_rewind.h               | 125 +++++++++++++++++++++++++++++
+ src/spec/speculative.cpp           |   1 +
+ src/spec/speculative.h             |   1 +
+ 11 files changed, 264 insertions(+), 2 deletions(-)
+ create mode 100644 src/spec/kv_rewind.h
+
+diff --git a/src/engine/engine_backend.h b/src/engine/engine_backend.h
+index 0eac5aa..ad9375b 100644
+--- a/src/engine/engine_backend.h
++++ b/src/engine/engine_backend.h
+@@ -30,6 +30,11 @@ class EngineBackend {
+   virtual void truncate_slot_kv(int slot_id, int new_seq_len) = 0;
+   virtual bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len) const = 0;
+   virtual int slot_seq_len(int slot_id) const = 0;
++  // Host snapshots of slot 0's sliding-window KV rings (0 bytes: not supported). After `restore_swa_ring` the slot holds
++  // `new_len` tokens and its rings are as they were when `saved_len` tokens had been written.
++  virtual size_t swa_ring_bytes() const { return 0; }
++  virtual void save_swa_ring(uint8_t* /*host*/) {}
++  virtual void restore_swa_ring(const uint8_t* /*host*/, int /*saved_len*/, int /*new_len*/) {}
+   virtual int max_logit_rows() const = 0;
+   virtual int device() const = 0;
+   virtual bool uses_int8_kv() const = 0;
+diff --git a/src/engine/fitq1_engine_backend.cu b/src/engine/fitq1_engine_backend.cu
+index beac0cf..87d9080 100644
+--- a/src/engine/fitq1_engine_backend.cu
++++ b/src/engine/fitq1_engine_backend.cu
+@@ -1592,6 +1592,58 @@ class Fitq1EngineBackend final : public EngineBackend {
+     validate_slot(slot_id);
+     return slot_seq_len_[static_cast<size_t>(slot_id)];
+   }
++
++  // Calls `fn(device_ptr, bytes)` for every sliding-window K/V ring (and its scales) of slot 0.
++  template <class Fn>
++  void for_each_swa_ring(Fn&& fn) const {
++    if (use_paged_kv_) return;
++    for (int l = 0; l < spec_.n_layer; ++l) {
++      const auto& ls = spec_.layers[static_cast<size_t>(l)];
++      const auto& rt = layers_[static_cast<size_t>(l)];
++      if (!ls.is_sliding || !rt.d_k_cache) continue;
++      const size_t rows = static_cast<size_t>(rt.swa_ring_cap);
++      const size_t kv_dim = static_cast<size_t>(ls.kv_dim());
++      const size_t kv_bytes = rows * (kv_fp4_ ? (kv_dim >> 1) : kv_dim * (kv_int8_ ? sizeof(int8_t) : sizeof(__half)));
++      const size_t sc_bytes = rows * (kv_fp4_ ? (kv_dim >> 5) : static_cast<size_t>(ls.n_head_kv)) * sizeof(__half);
++      fn(rt.d_k_cache, kv_bytes);
++      if (!ls.k_eq_v) fn(rt.d_v_cache, kv_bytes);
++      if (rt.d_k_scale) {
++        fn(static_cast<void*>(rt.d_k_scale), sc_bytes);
++        if (!ls.k_eq_v) fn(static_cast<void*>(rt.d_v_scale), sc_bytes);
++      }
++    }
++  }
++
++  size_t swa_ring_bytes() const override {
++    size_t total = 0;
++    for_each_swa_ring([&](void*, size_t bytes) { total += bytes; });
++    return total;
++  }
++
++  void save_swa_ring(uint8_t* host) override {
++    AXD_F1_CK(cudaSetDevice(cfg_.device));
++    for_each_swa_ring([&](void* dev, size_t bytes) {
++      AXD_F1_CK(cudaMemcpyAsync(host, dev, bytes, cudaMemcpyDeviceToHost, compute_stream_));
++      host += bytes;
++    });
++    AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
++  }
++
++  void restore_swa_ring(const uint8_t* host, int saved_len, int new_len) override {
++    if (new_len > slot_seq_len_[0] || new_len > saved_len) {
++      vx::fail("Fitq1EngineBackend::restore_swa_ring: new_len {} beyond seq_len {} or saved_len {}",
++               new_len, slot_seq_len_[0], saved_len);
++    }
++    AXD_F1_CK(cudaSetDevice(cfg_.device));
++    for_each_swa_ring([&](void* dev, size_t bytes) {
++      AXD_F1_CK(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, compute_stream_));
++      host += bytes;
++    });
++    AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
++    truncate_slot_kv(0, new_len);
++    slot_max_seq_[0] = saved_len;
++    max_seq_since_reset_ = saved_len;
++  }
+   int device() const override { return cfg_.device; }
+   bool uses_int8_kv() const override { return kv_int8_; }
+   bool uses_fp4_kv() const override { return kv_fp4_; }
+diff --git a/src/engine/hybrid_engine.cu b/src/engine/hybrid_engine.cu
+index 287d7b2..8c072b2 100644
+--- a/src/engine/hybrid_engine.cu
++++ b/src/engine/hybrid_engine.cu
+@@ -5439,6 +5439,16 @@ bool HybridDenseEngine::can_reuse_slot_kv_prefix(int slot_id, int prefix_len) co
+   return backend_->can_reuse_slot_kv_prefix(slot_id, prefix_len);
+ }
+ int HybridDenseEngine::slot_seq_len(int slot_id) const { return backend_->slot_seq_len(slot_id); }
++size_t HybridDenseEngine::swa_ring_bytes() const { return backend_->swa_ring_bytes(); }
++void HybridDenseEngine::save_swa_ring(uint8_t* host) { backend_->save_swa_ring(host); }
++void HybridDenseEngine::restore_swa_ring(const uint8_t* host, int saved_len, int new_len) {
++  backend_->restore_swa_ring(host, saved_len, new_len);
++}
++std::shared_ptr<uint8_t> HybridDenseEngine::alloc_pinned_host(size_t bytes) {
++  void* p = nullptr;
++  if (bytes == 0 || cudaMallocHost(&p, bytes) != cudaSuccess) return nullptr;
++  return std::shared_ptr<uint8_t>(static_cast<uint8_t*>(p), [](uint8_t* q) { cudaFreeHost(q); });
++}
+ int HybridDenseEngine::device() const { return backend_->device(); }
+ bool HybridDenseEngine::uses_int8_kv() const { return backend_->uses_int8_kv(); }
+ bool HybridDenseEngine::uses_fp4_kv() const { return backend_->uses_fp4_kv(); }
+diff --git a/src/engine/hybrid_engine.h b/src/engine/hybrid_engine.h
+index a13f04f..63f6e1a 100644
+--- a/src/engine/hybrid_engine.h
++++ b/src/engine/hybrid_engine.h
+@@ -171,6 +171,11 @@ class HybridDenseEngine {
+   void truncate_slot_kv(int slot_id, int new_seq_len);
+   bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len) const;
+   int slot_seq_len(int slot_id) const;
++  size_t swa_ring_bytes() const;
++  void save_swa_ring(uint8_t* host);
++  void restore_swa_ring(const uint8_t* host, int saved_len, int new_len);
++  // Page-locked host memory for fast GPU copies; null when the allocation fails.
++  static std::shared_ptr<uint8_t> alloc_pinned_host(size_t bytes);
+   int device() const;
+   bool uses_int8_kv() const;
+   bool uses_fp4_kv() const;
+diff --git a/src/spec/batch_scheduler.cpp b/src/spec/batch_scheduler.cpp
+index c8c4343..5aed5fc 100644
+--- a/src/spec/batch_scheduler.cpp
++++ b/src/spec/batch_scheduler.cpp
+@@ -4,6 +4,7 @@
+ #include <array>
+ #include <chrono>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <exception>
+ #include <utility>
+@@ -375,6 +376,15 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& ta
+         });
+   }
+ 
++  // `AXD_KV_REWIND=n`: number of sliding-window snapshots kept in host memory (0 turns them off).
++  // `AXD_KV_REWIND_MIN=n`: shortest prompt worth a snapshot.
++  const char* n_snap = std::getenv("AXD_KV_REWIND");
++  const char* min_tok = std::getenv("AXD_KV_REWIND_MIN");
++  if (!companion_drafter_) {
++    rewind_ = std::make_unique<KvRewindStore>(target_, dflash_drafter_, n_snap ? std::atoi(n_snap) : 8,
++                                              min_tok ? std::atoi(min_tok) : 2048);
++  }
++
+   worker_ = std::thread([this]() { worker_loop(); });
+ }
+ 
+@@ -595,11 +605,20 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
+     size_t lcp = 0;
+     if (allow_lcp) {
+       lcp = compute_lcp(slot_last_tokens_[0], job.req.prompt_tokens, job.req.prompt_tokens.size() - 1);
+-      if (lcp > 0 && !target_.can_reuse_slot_kv_prefix(0, static_cast<int>(lcp))) lcp = 0;
+-      if (lcp > 0 && dflash_drafter_ && !dflash_drafter_->can_reuse_slot_kv_prefix(0, static_cast<int>(lcp))) lcp = 0;
++      auto can_reuse = [&](size_t n) {
++        return target_.can_reuse_slot_kv_prefix(0, static_cast<int>(n)) &&
++               (!dflash_drafter_ || dflash_drafter_->can_reuse_slot_kv_prefix(0, static_cast<int>(n)));
++      };
++      if (lcp > 0 && !can_reuse(lcp)) {
++        lcp = rewind_ ? static_cast<size_t>(rewind_->rewind(job.req.prompt_tokens, lcp)) : 0;
++        if (lcp > 0 && !can_reuse(lcp)) lcp = 0;
++      }
+     }
+     scfg.reuse_prefix_len = static_cast<int>(lcp);
+     scfg.preserve_kv_on_exit = true;
++    if (rewind_ && scfg.mm_spans.empty()) {
++      scfg.on_prefill_done = [&] { rewind_->save(job.req.prompt_tokens); };
++    }
+ 
+     bool user_cancelled = false;
+     scfg.on_token = [&](int32_t tok_id) -> bool {
+diff --git a/src/spec/batch_scheduler.h b/src/spec/batch_scheduler.h
+index cfc6c3a..5f2fc61 100644
+--- a/src/spec/batch_scheduler.h
++++ b/src/spec/batch_scheduler.h
+@@ -30,6 +30,7 @@
+ #include "engine/hybrid_engine.h"
+ #include "spec/dflash_drafter.h"
+ #include "spec/json_grammar.h"
++#include "spec/kv_rewind.h"
+ #include "spec/speculative.h"
+ 
+ namespace axd::spec {
+@@ -248,6 +249,7 @@ class ContinuousBatchScheduler {
+   std::vector<ActiveSlot> slots_;
+   std::vector<std::vector<int32_t>> slot_last_tokens_;
+   std::vector<bool> slot_last_had_mm_;
++  std::unique_ptr<KvRewindStore> rewind_;  // slot 0 only
+   int active_tap_slot_ = 0;
+   int prefill_rr_cursor_ = 0;
+   std::vector<float> host_logits_buf_;
+diff --git a/src/spec/dflash_drafter.cu b/src/spec/dflash_drafter.cu
+index 2dbc56b..85b16f5 100644
+--- a/src/spec/dflash_drafter.cu
++++ b/src/spec/dflash_drafter.cu
+@@ -2274,6 +2274,43 @@ bool DFlashDrafter::copy_slot_kv_prefix(int src_slot, int dst_slot, int n_tokens
+   return true;
+ }
+ 
++size_t DFlashDrafter::swa_ring_bytes() const {
++  size_t rows = 0;
++  for (const auto& lg : impl_->layers) rows += static_cast<size_t>(lg.swa_ring_cap);
++  return 2 * rows * static_cast<size_t>(impl_->spec.kv_dim()) * sizeof(__half);
++}
++
++void DFlashDrafter::save_swa_ring(uint8_t* host) {
++  AXD_DF_CK(cudaSetDevice(impl_->device));
++  for (const auto& lg : impl_->layers) {
++    const size_t bytes = static_cast<size_t>(lg.swa_ring_cap) * static_cast<size_t>(impl_->spec.kv_dim()) * sizeof(__half);
++    if (bytes == 0) continue;
++    AXD_DF_CK(cudaMemcpyAsync(host, lg.d_k_cache, bytes, cudaMemcpyDeviceToHost, impl_->stream));
++    AXD_DF_CK(cudaMemcpyAsync(host + bytes, lg.d_v_cache, bytes, cudaMemcpyDeviceToHost, impl_->stream));
++    host += 2 * bytes;
++  }
++  AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
++}
++
++void DFlashDrafter::restore_swa_ring(const uint8_t* host, int saved_len, int new_len) {
++  if (new_len > impl_->slot_committed[0] || new_len > saved_len) {
++    vx::fail("DFlashDrafter::restore_swa_ring: new_len {} beyond committed {} or saved_len {}",
++             new_len, impl_->slot_committed[0], saved_len);
++  }
++  AXD_DF_CK(cudaSetDevice(impl_->device));
++  for (const auto& lg : impl_->layers) {
++    const size_t bytes = static_cast<size_t>(lg.swa_ring_cap) * static_cast<size_t>(impl_->spec.kv_dim()) * sizeof(__half);
++    if (bytes == 0) continue;
++    AXD_DF_CK(cudaMemcpyAsync(lg.d_k_cache, host, bytes, cudaMemcpyHostToDevice, impl_->stream));
++    AXD_DF_CK(cudaMemcpyAsync(lg.d_v_cache, host + bytes, bytes, cudaMemcpyHostToDevice, impl_->stream));
++    host += 2 * bytes;
++  }
++  AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
++  truncate_slot_kv(0, new_len);
++  impl_->slot_max_committed[0] = saved_len;
++  impl_->max_committed_since_reset = saved_len;
++}
++
+ void DFlashDrafter::ingest_contiguous_taps(const uint16_t* d_taps_bf16, int start_pos, int num_tokens) {
+   ingest_slot_contiguous_taps(0, d_taps_bf16, start_pos, num_tokens);
+ }
+diff --git a/src/spec/dflash_drafter.h b/src/spec/dflash_drafter.h
+index 1357e94..3524427 100644
+--- a/src/spec/dflash_drafter.h
++++ b/src/spec/dflash_drafter.h
+@@ -151,6 +151,11 @@ class DFlashDrafter {
+   bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len) const;
+   bool copy_slot_kv_prefix(int src_slot, int dst_slot, int n_tokens);
+ 
++  // Host snapshots of slot 0's sliding-window rings, see `EngineBackend::save_swa_ring`.
++  size_t swa_ring_bytes() const;
++  void save_swa_ring(uint8_t* host);
++  void restore_swa_ring(const uint8_t* host, int saved_len, int new_len);
++
+   void ingest_contiguous_taps(const uint16_t* d_taps_bf16, int start_pos, int num_tokens);
+   void ingest_slot_contiguous_taps(int slot_id, const uint16_t* d_taps_bf16, int start_pos, int num_tokens);
+ 
+diff --git a/src/spec/kv_rewind.h b/src/spec/kv_rewind.h
+new file mode 100644
+index 0000000..ed756a9
+--- /dev/null
++++ b/src/spec/kv_rewind.h
+@@ -0,0 +1,125 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <memory>
++#include <span>
++#include <utility>
++#include <vector>
++
++#include "engine/hybrid_engine.h"
++#include "spec/dflash_drafter.h"
++
++namespace axd::spec {
++
++// Lets slot 0 rewind further than its sliding-window rings reach. A ring keeps the last `window + kPrefillChunkSize`
++// positions, so once an answer is longer than `kPrefillChunkSize` the cache can no longer go back to the prompt, and a
++// follow-up that differs anywhere in that answer (a retokenized word, dropped reasoning) had to re-read everything.
++// Snapshots of the rings are kept in host memory at prompt ends; the full-context layers still hold every row in VRAM.
++//
++// `Target` and `Drafter` are template parameters so that the selection logic can be tested without a GPU.
++template <class Target, class Drafter>
++class KvRewindStoreT {
++ public:
++  static constexpr int kSlack = engine::kPrefillChunkSize;  // how far a restored ring can itself be rewound
++
++  KvRewindStoreT(Target& target, Drafter* drafter, int max_snapshots, int min_tokens)
++      : target_(target), drafter_(drafter), min_tokens_(static_cast<size_t>(std::max(1, min_tokens))),
++        target_bytes_(target.swa_ring_bytes()),
++        bytes_(target_bytes_ + (drafter ? drafter->swa_ring_bytes() : 0)),
++        max_snapshots_(target_bytes_ > 0 ? static_cast<size_t>(std::max(0, max_snapshots)) : 0) {}
++
++  // The KV caches hold `lcp` tokens in common with `prompt`, but cannot be truncated there. Restores the snapshot that
++  // keeps the most of them and returns that length (0: none fits, caches untouched).
++  int rewind(std::span<const int32_t> prompt, size_t lcp) {
++    if (max_snapshots_ == 0 || lcp == 0 || lcp > static_cast<size_t>(target_.slot_seq_len(0)) ||
++        (drafter_ && lcp > static_cast<size_t>(drafter_->slot_committed_len(0)))) {
++      return 0;
++    }
++    const Snapshot* best = nullptr;
++    size_t best_len = 0;
++    for (const auto& s : snaps_) {
++      const size_t n = common_prefix(s.tokens, prompt.first(lcp));
++      if (n > best_len && n + kSlack >= s.tokens.size()) {
++        best = &s;
++        best_len = n;
++      }
++    }
++    if (!best) return 0;
++    const int saved = static_cast<int>(best->tokens.size());
++    target_.restore_swa_ring(best->rings.get(), saved, static_cast<int>(best_len));
++    if (drafter_) drafter_->restore_swa_ring(best->rings.get() + target_bytes_, saved, static_cast<int>(best_len));
++    return static_cast<int>(best_len);
++  }
++
++  // Call when the caches hold exactly `prompt`.
++  void save(std::span<const int32_t> prompt) {
++    if (max_snapshots_ == 0 || prompt.size() < min_tokens_ ||
++        static_cast<size_t>(target_.slot_seq_len(0)) != prompt.size() ||
++        (drafter_ && static_cast<size_t>(drafter_->slot_committed_len(0)) != prompt.size())) {
++      return;
++    }
++    std::shared_ptr<uint8_t> rings = make_room(prompt);
++    if (!rings) rings = Target::alloc_pinned_host(bytes_);
++    if (!rings) return;
++    target_.save_swa_ring(rings.get());
++    if (drafter_) drafter_->save_swa_ring(rings.get() + target_bytes_);
++    snaps_.push_back(Snapshot{{prompt.begin(), prompt.end()}, std::move(rings)});
++  }
++
++  std::vector<size_t> positions() const {
++    std::vector<size_t> out;
++    for (const auto& s : snaps_) out.push_back(s.tokens.size());
++    return out;
++  }
++
++ private:
++  struct Snapshot {
++    std::vector<int32_t> tokens;
++    std::shared_ptr<uint8_t> rings;
++  };
++
++  static size_t common_prefix(std::span<const int32_t> a, std::span<const int32_t> b) {
++    const size_t lim = std::min(a.size(), b.size());
++    return static_cast<size_t>(std::mismatch(a.begin(), a.begin() + static_cast<ptrdiff_t>(lim), b.begin()).first - a.begin());
++  }
++
++  // Drops the snapshots `prompt` has left behind, then thins out the rest so that the largest stretch to re-read stays
++  // small. Returns a freed buffer to reuse. `snaps_` is ordered by length: what is left are prefixes of `prompt`.
++  std::shared_ptr<uint8_t> make_room(std::span<const int32_t> prompt) {
++    std::shared_ptr<uint8_t> spare;
++    std::erase_if(snaps_, [&](Snapshot& s) {
++      const bool usable = s.tokens.size() < prompt.size() && common_prefix(s.tokens, prompt) + kSlack >= s.tokens.size();
++      if (!usable) spare = std::move(s.rings);
++      return !usable;
++    });
++    while (snaps_.size() >= max_snapshots_) {
++      size_t victim = 0;
++      size_t least = SIZE_MAX;
++      for (size_t i = 0; i < snaps_.size(); ++i) {
++        const size_t next = i + 1 < snaps_.size() ? snaps_[i + 1].tokens.size() : prompt.size();
++        const size_t gap = next - snaps_[i].tokens.size();
++        if (gap < least) {
++          least = gap;
++          victim = i;
++        }
++      }
++      spare = std::move(snaps_[victim].rings);
++      snaps_.erase(snaps_.begin() + static_cast<ptrdiff_t>(victim));
++    }
++    return spare;
++  }
++
++  Target& target_;
++  Drafter* drafter_;
++  size_t min_tokens_;
++  size_t target_bytes_;
++  size_t bytes_;
++  size_t max_snapshots_;
++  std::vector<Snapshot> snaps_;
++};
++
++using KvRewindStore = KvRewindStoreT<engine::HybridDenseEngine, DFlashDrafter>;
++
++}  // namespace axd::spec
+diff --git a/src/spec/speculative.cpp b/src/spec/speculative.cpp
+index 6196112..8b882be 100644
+--- a/src/spec/speculative.cpp
++++ b/src/spec/speculative.cpp
+@@ -1518,6 +1518,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+                                    need_prefill_host_logits ? first_logits.data() : nullptr,
+                                    pf_mm_spans,
+                                    /*keep_device_logits=*/use_gpu_spec_sample);
++  if (cfg.on_prefill_done) cfg.on_prefill_done();
+   if (use_gpu_spec_sample) {
+     const uint64_t* gmask_ptr = nullptr;
+     int gmask_words = 0;
+diff --git a/src/spec/speculative.h b/src/spec/speculative.h
+index acadc0d..c89b9ff 100644
+--- a/src/spec/speculative.h
++++ b/src/spec/speculative.h
+@@ -43,6 +43,7 @@ struct SpecConfig {
+   int reuse_prefix_len = 0;                    // Number of prefix tokens `0 .. reuse_prefix_len - 1` already in KV cache
+   bool preserve_kv_on_exit = false;            // Keep target & DFlash KV synchronized on exit for multi-turn reuse
+   std::vector<engine::MultimodalEmbedSpan> mm_spans;  // Optional pre-encoded vision embeddings aligned to `prompt`
++  std::function<void()> on_prefill_done;       // Called once the whole prompt is in the target & DFlash KV caches
+   std::function<bool(int32_t)> on_token;       // Streaming callback for non-EOS tokens; return false to stop early
+ };
+ 
+-- 
+2.54.0.windows.1
+

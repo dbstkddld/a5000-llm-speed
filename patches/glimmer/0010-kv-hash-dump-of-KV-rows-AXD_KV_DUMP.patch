@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbstkddld <204386382+dbstkddld@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:00:00 +0900
+Subject: [PATCH] kv: hash dump of KV rows (AXD_KV_DUMP)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/engine/engine_backend.h        |  1 +
+ src/engine/fitq1_engine_backend.cu | 41 ++++++++++++++++++++++++++++++
+ src/engine/hybrid_engine.cu        |  1 +
+ src/engine/hybrid_engine.h         |  2 ++
+ src/spec/batch_scheduler.cpp       | 14 +++++++++-
+ 5 files changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/src/engine/engine_backend.h b/src/engine/engine_backend.h
+index ad9375b..d9dcc25 100644
+--- a/src/engine/engine_backend.h
++++ b/src/engine/engine_backend.h
+@@ -33,6 +33,7 @@ class EngineBackend {
+   // Host snapshots of slot 0's sliding-window KV rings (0 bytes: not supported). After `restore_swa_ring` the slot holds
+   // `new_len` tokens and its rings are as they were when `saved_len` tokens had been written.
+   virtual size_t swa_ring_bytes() const { return 0; }
++  virtual void dump_kv_hashes(const char* /*path*/) {}
+   virtual void save_swa_ring(uint8_t* /*host*/) {}
+   virtual void restore_swa_ring(const uint8_t* /*host*/, int /*saved_len*/, int /*new_len*/) {}
+   virtual int max_logit_rows() const = 0;
+diff --git a/src/engine/fitq1_engine_backend.cu b/src/engine/fitq1_engine_backend.cu
+index 87d9080..0f91b4c 100644
+--- a/src/engine/fitq1_engine_backend.cu
++++ b/src/engine/fitq1_engine_backend.cu
+@@ -1614,6 +1614,47 @@ class Fitq1EngineBackend final : public EngineBackend {
+     }
+   }
+ 
++  // File: int32 {layer, sliding, first position, positions}, then `positions` uint64 hashes of K rows and as many of V.
++  void dump_kv_hashes(const char* path) override {
++    if (use_paged_kv_) return;
++    AXD_F1_CK(cudaSetDevice(cfg_.device));
++    AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
++    std::FILE* f = std::fopen(path, "wb");
++    if (!f) return;
++    const int n = slot_seq_len_[0];
++    std::vector<uint8_t> buf;
++    for (int l = 0; l < spec_.n_layer; ++l) {
++      const auto& ls = spec_.layers[static_cast<size_t>(l)];
++      const auto& rt = layers_[static_cast<size_t>(l)];
++      const int lo = ls.is_sliding ? std::max(0, n - ls.sliding_window + 1) : 0;
++      const int rows = ls.is_sliding ? rt.swa_ring_cap : n;
++      const size_t row_b = kv_fp4_ ? static_cast<size_t>(ls.kv_dim() >> 1)
++                                   : static_cast<size_t>(ls.kv_dim()) * (kv_int8_ ? sizeof(int8_t) : sizeof(__half));
++      const size_t sc_b = rt.d_k_scale ? (kv_fp4_ ? static_cast<size_t>(ls.kv_dim() >> 5)
++                                                  : static_cast<size_t>(ls.n_head_kv)) * sizeof(__half) : 0;
++      const int32_t head[4] = {l, ls.is_sliding ? 1 : 0, lo, n - lo};
++      std::fwrite(head, sizeof(int32_t), 4, f);
++      for (int kv = 0; kv < 2; ++kv) {
++        std::vector<uint64_t> h(static_cast<size_t>(n - lo), 1469598103934665603ull);
++        auto mix = [&](const void* dev, size_t bytes) {
++          if (bytes == 0) return;
++          buf.resize(static_cast<size_t>(rows) * bytes);
++          AXD_F1_CK(cudaMemcpy(buf.data(), dev, buf.size(), cudaMemcpyDeviceToHost));
++          for (int p = lo; p < n; ++p) {
++            const uint8_t* r = buf.data() + static_cast<size_t>(ls.is_sliding ? p % rt.swa_ring_cap : p) * bytes;
++            uint64_t x = h[static_cast<size_t>(p - lo)];
++            for (size_t i = 0; i < bytes; ++i) x = (x ^ r[i]) * 1099511628211ull;
++            h[static_cast<size_t>(p - lo)] = x;
++          }
++        };
++        mix(kv ? rt.d_v_cache : rt.d_k_cache, row_b);
++        mix(kv ? rt.d_v_scale : rt.d_k_scale, sc_b);
++        std::fwrite(h.data(), sizeof(uint64_t), h.size(), f);
++      }
++    }
++    std::fclose(f);
++  }
++
+   size_t swa_ring_bytes() const override {
+     size_t total = 0;
+     for_each_swa_ring([&](void*, size_t bytes) { total += bytes; });
+diff --git a/src/engine/hybrid_engine.cu b/src/engine/hybrid_engine.cu
+index 8c072b2..d302c4e 100644
+--- a/src/engine/hybrid_engine.cu
++++ b/src/engine/hybrid_engine.cu
+@@ -5440,6 +5440,7 @@ bool HybridDenseEngine::can_reuse_slot_kv_prefix(int slot_id, int prefix_len) co
+ }
+ int HybridDenseEngine::slot_seq_len(int slot_id) const { return backend_->slot_seq_len(slot_id); }
+ size_t HybridDenseEngine::swa_ring_bytes() const { return backend_->swa_ring_bytes(); }
++void HybridDenseEngine::dump_kv_hashes(const char* path) { backend_->dump_kv_hashes(path); }
+ void HybridDenseEngine::save_swa_ring(uint8_t* host) { backend_->save_swa_ring(host); }
+ void HybridDenseEngine::restore_swa_ring(const uint8_t* host, int saved_len, int new_len) {
+   backend_->restore_swa_ring(host, saved_len, new_len);
+diff --git a/src/engine/hybrid_engine.h b/src/engine/hybrid_engine.h
+index 63f6e1a..bb4e110 100644
+--- a/src/engine/hybrid_engine.h
++++ b/src/engine/hybrid_engine.h
+@@ -172,6 +172,8 @@ class HybridDenseEngine {
+   bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len) const;
+   int slot_seq_len(int slot_id) const;
+   size_t swa_ring_bytes() const;
++  // Debugging: writes one hash per layer and position (K, V and their scales) for the tokens slot 0 can attend to.
++  void dump_kv_hashes(const char* path);
+   void save_swa_ring(uint8_t* host);
+   void restore_swa_ring(const uint8_t* host, int saved_len, int new_len);
+   // Page-locked host memory for fast GPU copies; null when the allocation fails.
+diff --git a/src/spec/batch_scheduler.cpp b/src/spec/batch_scheduler.cpp
+index 5aed5fc..4c80a11 100644
+--- a/src/spec/batch_scheduler.cpp
++++ b/src/spec/batch_scheduler.cpp
+@@ -600,6 +600,14 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
+   BatchJobResult out;
+   try {
+     SpecConfig scfg = job.req.cfg;
++    // `AXD_KV_DUMP=dir`: hashes of the KV rows after every prompt and every rewind.
++    auto dump_kv = [&](const char* tag) {
++      static const char* dir = std::getenv("AXD_KV_DUMP");
++      static int seq = 0;
++      if (!dir) return;
++      const std::string path = std::string(dir) + "/" + std::to_string(1000 + seq++) + "-" + tag + ".bin";
++      target_.dump_kv_hashes(path.c_str());
++    };
+     const bool allow_lcp = job.req.allow_prefix_cache && scfg.mm_spans.empty() && !slot_last_had_mm_[0] &&
+                            job.req.prompt_tokens.size() > 1;
+     size_t lcp = 0;
+@@ -612,12 +620,16 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
+       if (lcp > 0 && !can_reuse(lcp)) {
+         lcp = rewind_ ? static_cast<size_t>(rewind_->rewind(job.req.prompt_tokens, lcp)) : 0;
+         if (lcp > 0 && !can_reuse(lcp)) lcp = 0;
++        if (lcp > 0) dump_kv("restore");
+       }
+     }
+     scfg.reuse_prefix_len = static_cast<int>(lcp);
+     scfg.preserve_kv_on_exit = true;
+     if (rewind_ && scfg.mm_spans.empty()) {
+-      scfg.on_prefill_done = [&] { rewind_->save(job.req.prompt_tokens); };
++      scfg.on_prefill_done = [&] {
++        dump_kv("prefill");
++        rewind_->save(job.req.prompt_tokens);
++      };
+     }
+ 
+     bool user_cancelled = false;
+-- 
+2.54.0.windows.1
+

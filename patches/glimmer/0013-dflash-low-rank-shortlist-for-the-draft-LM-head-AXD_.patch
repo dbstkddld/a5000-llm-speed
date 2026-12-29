@@ -1,0 +1,764 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbstkddld <204386382+dbstkddld@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:00:00 +0900
+Subject: [PATCH] dflash: low-rank shortlist for the draft LM head
+ (AXD_DRAFT_SVD_HEAD, experimental)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/spec/dflash_drafter.cu | 697 +++++++++++++++++++++++++++++++++++--
+ 1 file changed, 676 insertions(+), 21 deletions(-)
+
+diff --git a/src/spec/dflash_drafter.cu b/src/spec/dflash_drafter.cu
+index ffa8e27..15921cf 100644
+--- a/src/spec/dflash_drafter.cu
++++ b/src/spec/dflash_drafter.cu
+@@ -10,6 +10,8 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <fstream>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -660,6 +662,455 @@ struct DFlashGraphEntry {
+   cudaGraphExec_t exec = nullptr;
+ };
+ 
++// ---- Low-rank shortlist for the draft LM head (`DS86SVD2`, ported from v1.0.1) ----
++// The first `core_vocab` and the special tokens are scored exactly; the rest is screened with a rank-R factorization and the
++// best 768 are scored again with the exact rows. Only drafts use this: the target still scores every token.
++// `red_v` is written again right after its last read, so each read of a result is followed by a barrier (v1.0.1 has none there).
++static constexpr int kSvdTailChunks = 48;
++static constexpr int kSvdCandPerChunk = 16;
++static constexpr int kSvdShortlistCand = kSvdTailChunks * kSvdCandPerChunk;  // 768
++static constexpr int kSvdCoreChunks = 8;                                     // 8 * 16 = 128 exact core cands
++static constexpr int kSvdPartStride = 34;                                    // [0..15]=val, [16..31]=id, [32]=cmax, [33]=csum
++
++__device__ __forceinline__ bool svd_better(float av, int32_t ai, float bv, int32_t bi) {
++  return (av > bv) || (av == bv && ai < bi);
++}
++
++__device__ __forceinline__ float svd_scale_logit(float v, float out_mult, float softcap) {
++  v *= out_mult;
++  if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
++  return v;
++}
++
++static __global__ void __launch_bounds__(256) k_svd_tail_screen(
++    const float* __restrict__ approx_tail,
++    int32_t rows,
++    int32_t ld,
++    int32_t tail_len,
++    int32_t id_offset,
++    int32_t* __restrict__ cand_ids) {
++  __shared__ float red_v[8];
++  __shared__ int32_t red_i[8];
++  __shared__ float bv_arr[256];
++  __shared__ int32_t bi_arr[256];
++
++  const int32_t row = static_cast<int32_t>(blockIdx.x);
++  const int32_t chunk = static_cast<int32_t>(blockIdx.y);
++  const int32_t nchunk = static_cast<int32_t>(gridDim.y);
++  const int tid = static_cast<int>(threadIdx.x);
++  if (row >= rows || tail_len <= 0) return;
++
++  const float* src = approx_tail + static_cast<size_t>(row) * ld;
++  const float neg_inf = -INFINITY;
++  float v0 = neg_inf, v1 = neg_inf;
++  int32_t i0 = 0x7fffffff, i1 = 0x7fffffff;
++
++  const int32_t n4 = tail_len >> 2;
++  const int32_t step4 = nchunk * 256;
++  const int warp = tid >> 5;
++  const int lane = tid & 31;
++  for (int32_t g4 = (warp * nchunk + chunk) * 32 + lane; g4 < n4; g4 += step4) {
++    const int32_t base = g4 << 2;
++    const float4 f = *reinterpret_cast<const float4*>(src + base);
++    const float vals[4] = {f.x, f.y, f.z, f.w};
++#pragma unroll
++    for (int q = 0; q < 4; ++q) {
++      const float vv = isfinite(vals[q]) ? vals[q] : neg_inf;
++      const int32_t ii = base + q;
++      if (svd_better(vv, ii, v0, i0)) {
++        v1 = v0; i1 = i0; v0 = vv; i0 = ii;
++      } else if (svd_better(vv, ii, v1, i1)) {
++        v1 = vv; i1 = ii;
++      }
++    }
++  }
++  if (chunk == 0) {
++    for (int32_t i = (n4 << 2) + tid; i < tail_len; i += 256) {
++      const float vv = isfinite(src[i]) ? src[i] : neg_inf;
++      if (svd_better(vv, i, v0, i0)) {
++        v1 = v0; i1 = i0; v0 = vv; i0 = i;
++      } else if (svd_better(vv, i, v1, i1)) {
++        v1 = vv; i1 = i;
++      }
++    }
++  }
++  bv_arr[tid] = v0;
++  bi_arr[tid] = i0;
++  __syncthreads();
++
++  int32_t* out = cand_ids + (static_cast<size_t>(row) * nchunk + chunk) * kSvdCandPerChunk;
++  for (int j = 0; j < kSvdCandPerChunk; ++j) {
++    float bv = bv_arr[tid];
++    int32_t bi = bi_arr[tid];
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++      const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
++      if (svd_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
++    }
++    if (lane == 0) { red_v[warp] = bv; red_i[warp] = bi; }
++    __syncthreads();
++    float wbv = (lane < 8) ? red_v[lane] : neg_inf;
++    int32_t wbi = (lane < 8) ? red_i[lane] : 0x7fffffff;
++#pragma unroll
++    for (int o = 4; o > 0; o >>= 1) {
++      const float ov = __shfl_xor_sync(0xffffffffu, wbv, o);
++      const int32_t oi = __shfl_xor_sync(0xffffffffu, wbi, o);
++      if (svd_better(ov, oi, wbv, wbi)) { wbv = ov; wbi = oi; }
++    }
++    wbi = __shfl_sync(0xffffffffu, wbi, 0);
++    if (tid == 0) out[j] = (wbi < tail_len) ? (wbi + id_offset) : -1;
++    if (bi_arr[tid] == wbi && wbi != 0x7fffffff) {
++      if (i1 != 0x7fffffff) {
++        bv_arr[tid] = v1; bi_arr[tid] = i1;
++        v1 = neg_inf; i1 = 0x7fffffff;
++      } else {
++        bv_arr[tid] = neg_inf; bi_arr[tid] = 0x7fffffff;
++      }
++    }
++    __syncthreads();
++  }
++}
++
++static __global__ void __launch_bounds__(256) k_svd_shortlist_plain8(
++    const int8_t* __restrict__ x_i8,
++    const float* __restrict__ x_scale,
++    const uint8_t* __restrict__ lm_u8,
++    const uint16_t* __restrict__ lm_srow,
++    const int32_t* __restrict__ cand_ids,
++    float* __restrict__ cand_logits,
++    int32_t rows,
++    int32_t k,
++    int32_t vocab,
++    int32_t n_cand,
++    float out_mult,
++    float softcap) {
++  __shared__ uint4 s_a[512];  // up to K = 8192 bytes (8 KiB)
++  const int32_t row = static_cast<int32_t>(blockIdx.x);
++  const int tid = static_cast<int>(threadIdx.x);
++  const int warp = tid >> 5;
++  const int lane = tid & 31;
++  const int32_t cidx = static_cast<int32_t>(blockIdx.y) * 8 + warp;
++  if (row >= rows || k <= 0 || k > 8192 || (k & 15) != 0) return;
++
++  const int k16 = k >> 4;
++  const uint4* a4 = reinterpret_cast<const uint4*>(x_i8 + static_cast<size_t>(row) * k);
++  for (int i = tid; i < k16; i += 256) s_a[i] = a4[i];
++  __syncthreads();
++
++  if (cidx >= n_cand) return;
++  const int32_t tok = cand_ids[static_cast<size_t>(row) * n_cand + cidx];
++  if (tok < 0 || tok >= vocab) {
++    if (lane == 0) cand_logits[static_cast<size_t>(row) * n_cand + cidx] = -INFINITY;
++    return;
++  }
++  const uint4* w4 = reinterpret_cast<const uint4*>(lm_u8 + static_cast<size_t>(tok) * k);
++  int32_t acc = 0;
++  for (int i = lane; i < k16; i += 32) {
++    const uint4 av = s_a[i];
++    const uint4 wv = __ldg(w4 + i);
++    acc = __dp4a(static_cast<int>(av.x), static_cast<int>(wv.x ^ 0x80808080u), acc);
++    acc = __dp4a(static_cast<int>(av.y), static_cast<int>(wv.y ^ 0x80808080u), acc);
++    acc = __dp4a(static_cast<int>(av.z), static_cast<int>(wv.z ^ 0x80808080u), acc);
++    acc = __dp4a(static_cast<int>(av.w), static_cast<int>(wv.w ^ 0x80808080u), acc);
++  }
++#pragma unroll
++  for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
++  if (lane == 0) {
++    const float sr = vx::quant::fitq::f16_to_f32(__ldg(lm_srow + tok));
++    const float raw_v = __ldg(x_scale + row) * sr * static_cast<float>(acc);
++    cand_logits[static_cast<size_t>(row) * n_cand + cidx] = svd_scale_logit(raw_v, out_mult, softcap);
++  }
++}
++
++static __global__ void __launch_bounds__(256) k_svd_exact_chunk_topk(
++    const float* __restrict__ logits,
++    int32_t rows,
++    int32_t ld,
++    int32_t len,
++    int32_t id_offset,
++    float out_mult,
++    float softcap,
++    float* __restrict__ out_partial) {
++  __shared__ float red_v[8];
++  __shared__ int32_t red_i[8];
++  __shared__ float cand_v[16 * 256];
++  __shared__ int32_t cand_i[16 * 256];
++
++  const int32_t chunk = static_cast<int32_t>(blockIdx.x);
++  const int32_t n_chunks = static_cast<int32_t>(gridDim.x);
++  const int32_t row = static_cast<int32_t>(blockIdx.y);
++  const int tid = static_cast<int>(threadIdx.x);
++  const int warp = tid >> 5;
++  const int lane = tid & 31;
++  if (row >= rows || len <= 0) return;
++
++  const int32_t chunk_len = (len + n_chunks - 1) / n_chunks;
++  const int32_t c0 = chunk * chunk_len;
++  const int32_t c1 = min(len, c0 + chunk_len);
++  const float neg_inf = -INFINITY;
++  const float* src = logits + static_cast<size_t>(row) * ld;
++
++#pragma unroll
++  for (int k = 0; k < 16; ++k) {
++    cand_v[k * 256 + tid] = neg_inf;
++    cand_i[k * 256 + tid] = 0x7fffffff;
++  }
++  float lmax = neg_inf;
++  for (int32_t i = c0 + tid; i < c1; i += 256) {
++    const float raw_v = src[i];
++    const float vv = isfinite(raw_v) ? svd_scale_logit(raw_v, out_mult, softcap) : neg_inf;
++    const int32_t ii = i + id_offset;
++    lmax = fmaxf(lmax, vv);
++    if (svd_better(vv, ii, cand_v[15 * 256 + tid], cand_i[15 * 256 + tid])) {
++      int p = 15;
++      while (p > 0 && svd_better(vv, ii, cand_v[(p - 1) * 256 + tid], cand_i[(p - 1) * 256 + tid])) {
++        cand_v[p * 256 + tid] = cand_v[(p - 1) * 256 + tid];
++        cand_i[p * 256 + tid] = cand_i[(p - 1) * 256 + tid];
++        --p;
++      }
++      cand_v[p * 256 + tid] = vv;
++      cand_i[p * 256 + tid] = ii;
++    }
++  }
++
++  float wmax = lmax;
++#pragma unroll
++  for (int o = 16; o > 0; o >>= 1) wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffffu, wmax, o));
++  if (lane == 0) red_v[warp] = wmax;
++  __syncthreads();
++  float gmax = (lane < 8) ? red_v[lane] : neg_inf;
++#pragma unroll
++  for (int o = 4; o > 0; o >>= 1) gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, o));
++  if (tid == 0) red_v[0] = gmax;
++  __syncthreads();
++  const float cmax = red_v[0];
++  __syncthreads();
++
++  float sum = 0.0f;
++  if (isfinite(cmax)) {
++    for (int32_t i = c0 + tid; i < c1; i += 256) {
++      const float raw_v = src[i];
++      if (isfinite(raw_v)) {
++        const float vv = svd_scale_logit(raw_v, out_mult, softcap);
++        sum += __expf(vv - cmax);
++      }
++    }
++  }
++  sum = kern::gpu::warp_reduce_sum(sum);
++  if (lane == 0) red_v[warp] = sum;
++  __syncthreads();
++  float gsum = (lane < 8) ? red_v[lane] : 0.0f;
++  gsum = kern::gpu::warp_reduce_sum(gsum);
++  if (tid == 0) red_v[0] = gsum;
++  __syncthreads();
++  const float csum = red_v[0];
++  __syncthreads();
++
++  float* out = out_partial + (static_cast<size_t>(row) * n_chunks + chunk) * kSvdPartStride;
++  int32_t* out_i = reinterpret_cast<int32_t*>(out);
++  int head_k = 0;
++  for (int j = 0; j < 16; ++j) {
++    float hv = neg_inf;
++    int32_t hi = 0x7fffffff;
++    if (head_k < 16) {
++      hv = cand_v[head_k * 256 + tid];
++      hi = cand_i[head_k * 256 + tid];
++      if (hi == 0x7fffffff || !(hv > neg_inf)) { hv = neg_inf; hi = 0x7fffffff; }
++    }
++    float bv = hv;
++    int32_t bi = hi;
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++      const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
++      if (svd_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
++    }
++    if (lane == 0) { red_v[warp] = bv; red_i[warp] = bi; }
++    __syncthreads();
++    float wbv = (lane < 8) ? red_v[lane] : neg_inf;
++    int32_t wbi = (lane < 8) ? red_i[lane] : 0x7fffffff;
++#pragma unroll
++    for (int o = 4; o > 0; o >>= 1) {
++      const float ov = __shfl_xor_sync(0xffffffffu, wbv, o);
++      const int32_t oi = __shfl_xor_sync(0xffffffffu, wbi, o);
++      if (svd_better(ov, oi, wbv, wbi)) { wbv = ov; wbi = oi; }
++    }
++    if (tid == 0) { red_v[0] = wbv; red_i[0] = wbi; }
++    __syncthreads();
++    const float win_v = red_v[0];
++    const int32_t win_i = red_i[0];
++    if (win_i != 0x7fffffff && hi == win_i) ++head_k;
++    if (tid == 0) {
++      out[j] = win_v;
++      out_i[16 + j] = win_i;
++    }
++    __syncthreads();
++  }
++  if (tid == 0) {
++    out[32] = cmax;
++    out[33] = csum;
++  }
++}
++
++static __global__ void __launch_bounds__(256) k_svd_merge_topk(
++    const int32_t* __restrict__ cand_ids,
++    const float* __restrict__ cand_logits,
++    const float* __restrict__ core_partial,
++    int32_t core_chunks,
++    const float* __restrict__ spec_partial,
++    int32_t rows,
++    int32_t n_cand,
++    int32_t vocab,
++    int32_t top_k,
++    float* __restrict__ out_val,
++    int32_t* __restrict__ out_idx,
++    float* __restrict__ out_row_mass) {
++  __shared__ float sv[1024];
++  __shared__ int32_t si[1024];
++  __shared__ float red_v[8];
++  __shared__ int32_t red_i[8];
++
++  const int32_t row = static_cast<int32_t>(blockIdx.x);
++  const int tid = static_cast<int>(threadIdx.x);
++  const int warp = tid >> 5;
++  const int lane = tid & 31;
++  const int32_t n_core = (core_partial != nullptr && core_chunks > 0) ? (core_chunks * 16) : 0;
++  const int32_t n_spec = (spec_partial != nullptr) ? 16 : 0;
++  const int32_t n_exact = n_core + n_spec;
++  const int32_t total = n_exact + n_cand;
++  if (row >= rows || n_cand <= 0 || total > 1024 || top_k <= 0) return;
++  if (top_k > 16) top_k = 16;
++
++  const float neg_inf = -INFINITY;
++  const int32_t* rids = cand_ids + static_cast<size_t>(row) * n_cand;
++  const float* rlog = cand_logits + static_cast<size_t>(row) * n_cand;
++  const float* cp_base = (n_core > 0) ? (core_partial + static_cast<size_t>(row) * core_chunks * kSvdPartStride) : nullptr;
++  const float* sp_base = (n_spec > 0) ? (spec_partial + static_cast<size_t>(row) * kSvdPartStride) : nullptr;
++
++  float lmax = neg_inf;
++  if (cp_base != nullptr && tid < core_chunks) {
++    const float cm = cp_base[tid * kSvdPartStride + 32];
++    if (isfinite(cm)) lmax = fmaxf(lmax, cm);
++  }
++  if (sp_base != nullptr && tid == 0) {
++    const float sm = sp_base[32];
++    if (isfinite(sm)) lmax = fmaxf(lmax, sm);
++  }
++  for (int i = tid; i < 1024; i += 256) {
++    if (i < n_core) {
++      const int c = i >> 4;
++      const int j = i & 15;
++      const float* mp = cp_base + c * kSvdPartStride;
++      const int32_t* mi = reinterpret_cast<const int32_t*>(mp);
++      const int32_t id = mi[16 + j];
++      const float lg = (id >= 0 && id < vocab && isfinite(mp[j])) ? mp[j] : neg_inf;
++      sv[i] = lg;
++      si[i] = (lg > neg_inf) ? id : 0x7fffffff;
++    } else if (i < n_exact) {
++      const int j = i - n_core;
++      const int32_t* mi = reinterpret_cast<const int32_t*>(sp_base);
++      const int32_t id = mi[16 + j];
++      const float lg = (id >= 0 && id < vocab && isfinite(sp_base[j])) ? sp_base[j] : neg_inf;
++      sv[i] = lg;
++      si[i] = (lg > neg_inf) ? id : 0x7fffffff;
++    } else if (i < total) {
++      const int j = i - n_exact;
++      const int32_t id = rids[j];
++      const float lg = (id >= 0 && id < vocab && isfinite(rlog[j])) ? rlog[j] : neg_inf;
++      sv[i] = lg;
++      si[i] = (lg > neg_inf) ? id : 0x7fffffff;
++      if (lg > lmax) lmax = lg;
++    } else {
++      sv[i] = neg_inf;
++      si[i] = 0x7fffffff;
++    }
++  }
++  __syncthreads();
++
++  float wmax = lmax;
++#pragma unroll
++  for (int o = 16; o > 0; o >>= 1) wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffffu, wmax, o));
++  if (lane == 0) red_v[warp] = wmax;
++  __syncthreads();
++  float gmax_w = (lane < 8) ? red_v[lane] : neg_inf;
++#pragma unroll
++  for (int o = 4; o > 0; o >>= 1) gmax_w = fmaxf(gmax_w, __shfl_xor_sync(0xffffffffu, gmax_w, o));
++  if (tid == 0) red_v[0] = gmax_w;
++  __syncthreads();
++  const float gmax = red_v[0];
++  __syncthreads();
++
++  float lsum = 0.0f;
++  if (isfinite(gmax)) {
++    if (cp_base != nullptr && tid < core_chunks) {
++      const float cm = cp_base[tid * kSvdPartStride + 32];
++      const float cs = cp_base[tid * kSvdPartStride + 33];
++      if (isfinite(cm) && isfinite(cs) && cs > 0.0f) lsum += cs * __expf(cm - gmax);
++    }
++    if (sp_base != nullptr && tid == 0) {
++      const float sm = sp_base[32];
++      const float ss = sp_base[33];
++      if (isfinite(sm) && isfinite(ss) && ss > 0.0f) lsum += ss * __expf(sm - gmax);
++    }
++    for (int i = n_exact + tid; i < total; i += 256) {
++      if (sv[i] > neg_inf) lsum += __expf(sv[i] - gmax);
++    }
++  }
++  lsum = kern::gpu::warp_reduce_sum(lsum);
++  if (lane == 0) red_v[warp] = lsum;
++  __syncthreads();
++  float z_full = (lane < 8) ? red_v[lane] : 0.0f;
++  z_full = kern::gpu::warp_reduce_sum(z_full);
++  if (tid == 0) red_v[0] = z_full;
++  __syncthreads();
++  const float z_tot = red_v[0];
++  __syncthreads();
++
++  const size_t out_base = static_cast<size_t>(row) * top_k;
++  float z_topk = 0.0f;
++  for (int k = 0; k < top_k; ++k) {
++    float bv = neg_inf;
++    int32_t bi = 0x7fffffff;
++    for (int i = tid; i < total; i += 256) {
++      if (svd_better(sv[i], si[i], bv, bi)) { bv = sv[i]; bi = si[i]; }
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++      const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
++      if (svd_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
++    }
++    if (lane == 0) { red_v[warp] = bv; red_i[warp] = bi; }
++    __syncthreads();
++    float wbv = (lane < 8) ? red_v[lane] : neg_inf;
++    int32_t wbi = (lane < 8) ? red_i[lane] : 0x7fffffff;
++#pragma unroll
++    for (int o = 4; o > 0; o >>= 1) {
++      const float ov = __shfl_xor_sync(0xffffffffu, wbv, o);
++      const int32_t oi = __shfl_xor_sync(0xffffffffu, wbi, o);
++      if (svd_better(ov, oi, wbv, wbi)) { wbv = ov; wbi = oi; }
++    }
++    if (tid == 0) { red_v[0] = wbv; red_i[0] = wbi; }
++    __syncthreads();
++    const float win_v = red_v[0];
++    const int32_t win_i = red_i[0];
++    if (tid == 0) {
++      out_val[out_base + k] = (win_i < vocab) ? win_v : -1e38f;
++      out_idx[out_base + k] = (win_i < vocab) ? win_i : 0;
++      if (win_i < vocab && isfinite(gmax) && win_v > neg_inf) z_topk += __expf(win_v - gmax);
++    }
++    if (win_i < vocab) {
++      for (int i = tid; i < total; i += 256) {
++        if (si[i] == win_i) { sv[i] = neg_inf; si[i] = 0x7fffffff; }
++      }
++    }
++    __syncthreads();
++  }
++  if (tid == 0 && out_row_mass != nullptr) {
++    out_row_mass[row] = (z_tot > 0.0f && z_topk > 0.0f) ? fminf(1.0f, fmaxf(0.0f, z_topk / z_tot)) : 1.0f;
++  }
++}
+ // 512-thread (`16`-warp = 1 warp/candidate) Parallel DFlash-2 `CandidateSelector`:
+ //   - Scores all `top_k` (`16`) candidates at each position simultaneously in ONE barrier (`16x` fewer barriers!)
+ //   - Uses 64-bit coalesced Split-Q8 vector loads (`uint2` + `float4`) when `rank == 256`
+@@ -1583,6 +2034,32 @@ struct DFlashDrafter::Impl {
+   size_t unpack_scratch_bytes = 0;
+ 
+   // Optional FITQ 1.0 (`.fitq`) shared LM head activation scratch (< 1.1 MiB)
++  // Optional low-rank shortlist for the draft LM head, loaded from `AXD_DRAFT_SVD_HEAD=<file>`
++  struct SvdDraftHead {
++    bool valid = false;
++    int vocab = 0;
++    int padded_tail = 0;
++    int tail_len = 0;
++    int k = 0;
++    int rank = 0;
++    int core_vocab = 0;
++    int spec_start = 0;
++    int spec_len = 0;
++    int max_rows = 0;
++    uint8_t* d_vt_u8 = nullptr;
++    uint16_t* d_vt_srow = nullptr;
++    uint8_t* d_u_u8 = nullptr;
++    uint16_t* d_u_srow = nullptr;
++    float* d_z_f32 = nullptr;
++    int8_t* d_z_i8 = nullptr;
++    float* d_z_scale = nullptr;
++    int32_t* d_z_sum = nullptr;
++    int32_t* d_cand_ids = nullptr;
++    float* d_cand_logits = nullptr;
++    float* d_core_part = nullptr;
++    float* d_spec_part = nullptr;
++  } svd_head;
++
+   int8_t* d_fitq1_i8 = nullptr;
+   float* d_fitq1_scale = nullptr;
+   int32_t* d_fitq1_sum = nullptr;
+@@ -1918,7 +2395,174 @@ struct DFlashDrafter::Impl {
+       AXD_DF_CK(cudaMalloc(&d_fitq1_scale, lc * sizeof(float)));
+       AXD_DF_CK(cudaMalloc(&d_fitq1_sum, lc * sizeof(int32_t)));
+       AXD_DF_CK(cudaMalloc(&d_fitq1_rot_tmp, lc * spec.n_embd * sizeof(float)));
+-    }
++      const char* svd_path = std::getenv("AXD_DRAFT_SVD_HEAD");
++      if (svd_path && *svd_path && has_selector && head_view.fitq1_is_plain8 && head_view.fitq1_rot_in > 1 &&
++          head_view.fitq1_rot_out == 1 && spec.n_embd <= 8192 && (spec.n_embd & 15) == 0) {
++        load_svd_draft_head(svd_path, head_view.n_vocab, spec.n_embd, static_cast<int>(lc));
++      }
++    }
++  }
++
++  void load_svd_draft_head(const std::string& path, int expected_v, int expected_k, int max_rows) {
++    std::ifstream f(path, std::ios::binary);
++    if (!f) {
++      std::fprintf(stderr, "[DFLASH-SVD] WARNING: could not open '%s'; using full plain8 draft LM head\n", path.c_str());
++      return;
++    }
++    uint8_t hdr[64] = {};
++    if (!f.read(reinterpret_cast<char*>(hdr), 64)) return;
++    if (std::memcmp(hdr, "DS86SVD2", 8) != 0) {
++      std::fprintf(stderr, "[DFLASH-SVD] WARNING: invalid magic in '%s'\n", path.c_str());
++      return;
++    }
++    auto rd_u32 = [&](size_t off) -> uint32_t {
++      uint32_t v = 0;
++      std::memcpy(&v, hdr + off, 4);
++      return v;
++    };
++    const int v = static_cast<int>(rd_u32(8));
++    const int padded_tail = static_cast<int>(rd_u32(12));
++    const int k = static_cast<int>(rd_u32(16));
++    const int rank = static_cast<int>(rd_u32(20));
++    const int core_vocab = static_cast<int>(rd_u32(56));
++    const int spec_start = static_cast<int>(rd_u32(60));
++    if (v != expected_v || k != expected_k || rank <= 0 || (rank % 128) != 0 ||
++        core_vocab < 0 || (core_vocab % 128) != 0 || core_vocab >= v ||
++        (spec_start != 0 && (spec_start <= core_vocab || spec_start >= v || (spec_start % 128) != 0))) {
++      std::fprintf(stderr, "[DFLASH-SVD] WARNING: incompatible header in '%s' (V=%d/%d K=%d/%d R=%d core=%d spec=%d)\n",
++                   path.c_str(), v, expected_v, k, expected_k, rank, core_vocab, spec_start);
++      return;
++    }
++    const int tail_end = (spec_start > 0) ? spec_start : v;
++    const int tail_len = tail_end - core_vocab;
++    if (tail_len <= 0 || padded_tail < tail_len || padded_tail > v || (padded_tail % 128) != 0) return;
++
++    auto align64 = [](size_t n) -> size_t { return (n + 63ull) & ~63ull; };
++    const size_t vt_u8_b = static_cast<size_t>(rank) * k;
++    const size_t vt_sr_b = static_cast<size_t>(rank) * sizeof(uint16_t);
++    const size_t u_u8_b = static_cast<size_t>(padded_tail) * rank;
++    const size_t u_sr_b = static_cast<size_t>(padded_tail) * sizeof(uint16_t);
++    const size_t total_need_vram = vt_u8_b + vt_sr_b + u_u8_b + u_sr_b + (16ull << 20);
++    size_t free_b = 0, total_b = 0;
++    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < total_need_vram + (96ull << 20)) {
++      std::fprintf(stderr, "[DFLASH-SVD] WARNING: insufficient free VRAM (%.1f MiB) for '%s' (need %.1f MiB); skipping\n",
++                   free_b / 1048576.0, path.c_str(), total_need_vram / 1048576.0);
++      return;
++    }
++
++    auto read_sec = [&](size_t bytes, std::vector<uint8_t>& buf) -> bool {
++      buf.resize(bytes);
++      if (!f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(bytes))) return false;
++      const size_t pad = align64(bytes) - bytes;
++      if (pad > 0) f.seekg(static_cast<std::streamoff>(pad), std::ios::cur);
++      return !f.fail();
++    };
++    std::vector<uint8_t> h_vt_u8, h_vt_sr, h_u_u8, h_u_sr;
++    if (!read_sec(vt_u8_b, h_vt_u8) || !read_sec(vt_sr_b, h_vt_sr) ||
++        !read_sec(u_u8_b, h_u_u8) || !read_sec(u_sr_b, h_u_sr)) {
++      std::fprintf(stderr, "[DFLASH-SVD] WARNING: truncated SVD file '%s'\n", path.c_str());
++      return;
++    }
++
++    AXD_DF_CK(cudaMalloc(&svd_head.d_vt_u8, vt_u8_b));
++    AXD_DF_CK(cudaMalloc(&svd_head.d_vt_srow, vt_sr_b));
++    AXD_DF_CK(cudaMalloc(&svd_head.d_u_u8, u_u8_b));
++    AXD_DF_CK(cudaMalloc(&svd_head.d_u_srow, u_sr_b));
++    AXD_DF_CK(cudaMemcpy(svd_head.d_vt_u8, h_vt_u8.data(), vt_u8_b, cudaMemcpyHostToDevice));
++    AXD_DF_CK(cudaMemcpy(svd_head.d_vt_srow, h_vt_sr.data(), vt_sr_b, cudaMemcpyHostToDevice));
++    AXD_DF_CK(cudaMemcpy(svd_head.d_u_u8, h_u_u8.data(), u_u8_b, cudaMemcpyHostToDevice));
++    AXD_DF_CK(cudaMemcpy(svd_head.d_u_srow, h_u_sr.data(), u_sr_b, cudaMemcpyHostToDevice));
++
++    const size_t mr = static_cast<size_t>(std::max(max_rows, 16));
++    AXD_DF_CK(cudaMalloc(&svd_head.d_z_f32, mr * rank * sizeof(float)));
++    AXD_DF_CK(cudaMalloc(&svd_head.d_z_i8, mr * rank * sizeof(int8_t)));
++    AXD_DF_CK(cudaMalloc(&svd_head.d_z_scale, mr * sizeof(float)));
++    AXD_DF_CK(cudaMalloc(&svd_head.d_z_sum, mr * sizeof(int32_t)));
++    AXD_DF_CK(cudaMalloc(&svd_head.d_cand_ids, mr * kSvdShortlistCand * sizeof(int32_t)));
++    AXD_DF_CK(cudaMalloc(&svd_head.d_cand_logits, mr * kSvdShortlistCand * sizeof(float)));
++    AXD_DF_CK(cudaMalloc(&svd_head.d_core_part, mr * kSvdCoreChunks * kSvdPartStride * sizeof(float)));
++    AXD_DF_CK(cudaMalloc(&svd_head.d_spec_part, mr * kSvdPartStride * sizeof(float)));
++
++    svd_head.vocab = v;
++    svd_head.padded_tail = padded_tail;
++    svd_head.tail_len = tail_len;
++    svd_head.k = k;
++    svd_head.rank = rank;
++    svd_head.core_vocab = core_vocab;
++    svd_head.spec_start = spec_start;
++    svd_head.spec_len = (spec_start > 0) ? (v - spec_start) : 0;
++    svd_head.max_rows = static_cast<int>(mr);
++    svd_head.valid = true;
++    std::printf("[DFLASH-SVD] Loaded draft LM-head shortlist: core %d, special %d, rank %d (%.1f MiB)\n",
++                svd_head.core_vocab, svd_head.spec_len, svd_head.rank,
++                (vt_u8_b + vt_sr_b + u_u8_b + u_sr_b) / 1048576.0);
++  }
++
++  void run_svd_shortlist_topk(const engine::SharedHeadView& head,
++                              const float* d_in_f32,
++                              int rows,
++                              int top_k,
++                              float* d_out_unary,
++                              int32_t* d_out_ids,
++                              float* d_out_mass) {
++    const auto& sh = svd_head;
++    vx::mistral5::fitq1::launch_m5_fitq1_rot_a8(
++        d_in_f32, head.d_fitq1_sign_in, rows, spec.n_embd, head.fitq1_rot_in,
++        false, 0.0f, d_fitq1_i8, d_fitq1_scale, d_fitq1_sum, d_fitq1_rot_tmp, stream);
++
++    if (sh.core_vocab > 0) {
++      vx::mistral5::fitq1::launch_m5_fitq1_plain8_linear(
++          head.d_weight, head.d_fitq1_s_row, nullptr, 1,
++          d_fitq1_i8, d_fitq1_scale, d_fitq1_sum, nullptr,
++          rows, sh.core_vocab, spec.n_embd, sh.core_vocab, false, false, false,
++          d_logits, nullptr, stream);
++      const dim3 cg(static_cast<unsigned>(kSvdCoreChunks), static_cast<unsigned>(rows));
++      k_svd_exact_chunk_topk<<<cg, 256, 0, stream>>>(
++          d_logits, rows, sh.core_vocab, sh.core_vocab, 0,
++          spec.output_multiplier, spec.final_logit_softcap, sh.d_core_part);
++    }
++    if (sh.spec_len > 0) {
++      vx::mistral5::fitq1::launch_m5_fitq1_plain8_linear(
++          head.d_weight + static_cast<size_t>(sh.spec_start) * spec.n_embd,
++          head.d_fitq1_s_row + sh.spec_start, nullptr, 1,
++          d_fitq1_i8, d_fitq1_scale, d_fitq1_sum, nullptr,
++          rows, sh.spec_len, spec.n_embd, sh.spec_len, false, false, false,
++          d_logits, nullptr, stream);
++      const dim3 sg(1u, static_cast<unsigned>(rows));
++      k_svd_exact_chunk_topk<<<sg, 256, 0, stream>>>(
++          d_logits, rows, sh.spec_len, sh.spec_len, sh.spec_start,
++          spec.output_multiplier, spec.final_logit_softcap, sh.d_spec_part);
++    }
++
++    vx::mistral5::fitq1::launch_m5_fitq1_plain8_linear(
++        sh.d_vt_u8, sh.d_vt_srow, nullptr, 1,
++        d_fitq1_i8, d_fitq1_scale, d_fitq1_sum, nullptr,
++        rows, sh.rank, spec.n_embd, sh.rank, false, false, false,
++        sh.d_z_f32, nullptr, stream);
++    vx::mistral5::fitq1::launch_m5_fitq1_rot_a8(
++        sh.d_z_f32, nullptr, rows, sh.rank, /*rot_in=*/1,
++        false, 0.0f, sh.d_z_i8, sh.d_z_scale, sh.d_z_sum, d_fitq1_rot_tmp, stream);
++    vx::mistral5::fitq1::launch_m5_fitq1_plain8_linear(
++        sh.d_u_u8, sh.d_u_srow, nullptr, 1,
++        sh.d_z_i8, sh.d_z_scale, sh.d_z_sum, nullptr,
++        rows, sh.padded_tail, sh.rank, sh.padded_tail, false, false, false,
++        d_logits, nullptr, stream);
++
++    const dim3 scg(static_cast<unsigned>(rows), static_cast<unsigned>(kSvdTailChunks));
++    k_svd_tail_screen<<<scg, 256, 0, stream>>>(
++        d_logits, rows, sh.padded_tail, sh.tail_len, sh.core_vocab, sh.d_cand_ids);
++
++    const dim3 rsg(static_cast<unsigned>(rows), static_cast<unsigned>((kSvdShortlistCand + 7) / 8));
++    k_svd_shortlist_plain8<<<rsg, 256, 0, stream>>>(
++        d_fitq1_i8, d_fitq1_scale, head.d_weight, head.d_fitq1_s_row,
++        sh.d_cand_ids, sh.d_cand_logits, rows, spec.n_embd, head.n_vocab, kSvdShortlistCand,
++        spec.output_multiplier, spec.final_logit_softcap);
++    k_svd_merge_topk<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
++        sh.d_cand_ids, sh.d_cand_logits,
++        (sh.core_vocab > 0) ? sh.d_core_part : nullptr, (sh.core_vocab > 0) ? kSvdCoreChunks : 0,
++        (sh.spec_len > 0) ? sh.d_spec_part : nullptr,
++        rows, kSvdShortlistCand, head.n_vocab, top_k,
++        d_out_unary, d_out_ids, d_out_mass);
+   }
+ 
+   void cleanup() noexcept {
+@@ -1962,6 +2606,10 @@ struct DFlashDrafter::Impl {
+     cf(d_cand_probs); cf(d_sel_hidden); cf(d_proposal); cf(d_lattice);
+     cf(d_xq); cf(d_x_rot_f16); cf(d_w_unpack_scratch);
+     cf(d_fitq1_i8); cf(d_fitq1_scale); cf(d_fitq1_sum); cf(d_fitq1_rot_tmp);
++    cf(svd_head.d_vt_u8); cf(svd_head.d_vt_srow); cf(svd_head.d_u_u8); cf(svd_head.d_u_srow);
++    cf(svd_head.d_z_f32); cf(svd_head.d_z_i8); cf(svd_head.d_z_scale); cf(svd_head.d_z_sum);
++    cf(svd_head.d_cand_ids); cf(svd_head.d_cand_logits); cf(svd_head.d_core_part); cf(svd_head.d_spec_part);
++    svd_head.valid = false;
+     chf(h_batch_roots_pin); cf(d_batch_roots);
+     cf(d_batch_pos); cf(d_batch_slots_swa); cf(d_batch_slots_glob);
+     cf(d_batch_bidir_mask); cf(d_batch_tok_seq); cf(d_batch_tok_start); cf(d_batch_draft_rows);
+@@ -2661,7 +3309,12 @@ void DFlashDrafter::propose_block(int32_t root_token,
+     impl_->rmsnorm_and_quant(impl_->d_x + s.n_embd, impl_->d_output_norm, s.n_embd, n_draft,
+                              impl_->d_x_norm, head_tr || sel_tr, head_tr ? head_vtq : sel_vtq);
+ 
+-    if (head.is_fitq1) {
++    const bool use_svd_head = impl_->svd_head.valid && !want_logits && s.selector_top_k <= 16 &&
++                              n_draft <= impl_->svd_head.max_rows;
++    if (use_svd_head) {
++      impl_->run_svd_shortlist_topk(head, impl_->d_x_norm, n_draft, s.selector_top_k,
++                                    impl_->d_cand_unary, impl_->d_cand_ids, impl_->d_row_mass);
++    } else if (head.is_fitq1) {
+       vx::mistral5::fitq1::launch_m5_fitq1_rot_a8(
+           impl_->d_x_norm, head.d_fitq1_sign_in, n_draft, s.n_embd, head.fitq1_rot_in,
+           false, 0.0f, impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum,
+@@ -2703,25 +3356,27 @@ void DFlashDrafter::propose_block(int32_t root_token,
+       }
+ 
+       const int top_k = s.selector_top_k;
+-      const bool write_scaled = want_logits && (s.output_multiplier != 1.0f || s.final_logit_softcap > 0.0f);
+-      const dim3 s1_grid(static_cast<unsigned>(kTopKChunks), static_cast<unsigned>(n_draft));
+-      if (head.n_vocab <= kTopKChunks * 256 * 8) {
+-        k_topk_stage1<8><<<s1_grid, 256, 0, impl_->stream>>>(
+-            impl_->d_logits, head.n_vocab, top_k, s.output_multiplier, s.final_logit_softcap, write_scaled,
+-            impl_->d_topk_s1_val, impl_->d_topk_s1_idx, impl_->d_topk_s1_lse);
+-      } else {
+-        k_topk_stage1<16><<<s1_grid, 256, 0, impl_->stream>>>(
+-            impl_->d_logits, head.n_vocab, top_k, s.output_multiplier, s.final_logit_softcap, write_scaled,
+-            impl_->d_topk_s1_val, impl_->d_topk_s1_idx, impl_->d_topk_s1_lse);
+-      }
+-      if (top_k <= 16) {
+-        k_topk_stage2<8><<<n_draft, 256, 0, impl_->stream>>>(
+-            impl_->d_topk_s1_val, impl_->d_topk_s1_idx, impl_->d_topk_s1_lse,
+-            top_k, impl_->d_cand_unary, impl_->d_cand_ids, impl_->d_row_mass);
+-      } else {
+-        k_topk_stage2<16><<<n_draft, 256, 0, impl_->stream>>>(
+-            impl_->d_topk_s1_val, impl_->d_topk_s1_idx, impl_->d_topk_s1_lse,
+-            top_k, impl_->d_cand_unary, impl_->d_cand_ids, impl_->d_row_mass);
++      if (!use_svd_head) {
++        const bool write_scaled = want_logits && (s.output_multiplier != 1.0f || s.final_logit_softcap > 0.0f);
++        const dim3 s1_grid(static_cast<unsigned>(kTopKChunks), static_cast<unsigned>(n_draft));
++        if (head.n_vocab <= kTopKChunks * 256 * 8) {
++          k_topk_stage1<8><<<s1_grid, 256, 0, impl_->stream>>>(
++              impl_->d_logits, head.n_vocab, top_k, s.output_multiplier, s.final_logit_softcap, write_scaled,
++              impl_->d_topk_s1_val, impl_->d_topk_s1_idx, impl_->d_topk_s1_lse);
++        } else {
++          k_topk_stage1<16><<<s1_grid, 256, 0, impl_->stream>>>(
++              impl_->d_logits, head.n_vocab, top_k, s.output_multiplier, s.final_logit_softcap, write_scaled,
++              impl_->d_topk_s1_val, impl_->d_topk_s1_idx, impl_->d_topk_s1_lse);
++        }
++        if (top_k <= 16) {
++          k_topk_stage2<8><<<n_draft, 256, 0, impl_->stream>>>(
++              impl_->d_topk_s1_val, impl_->d_topk_s1_idx, impl_->d_topk_s1_lse,
++              top_k, impl_->d_cand_unary, impl_->d_cand_ids, impl_->d_row_mass);
++        } else {
++          k_topk_stage2<16><<<n_draft, 256, 0, impl_->stream>>>(
++              impl_->d_topk_s1_val, impl_->d_topk_s1_idx, impl_->d_topk_s1_lse,
++              top_k, impl_->d_cand_unary, impl_->d_cand_ids, impl_->d_row_mass);
++        }
+       }
+ 
+       if (want_chain) k_dflash2_selector_parallel<<<1, 512, 0, impl_->stream>>>(
+-- 
+2.54.0.windows.1
+

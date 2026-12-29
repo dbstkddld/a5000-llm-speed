@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbstkddld <204386382+dbstkddld@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:00:00 +0900
+Subject: [PATCH] spec: sampling audit (AXD_SPEC_AUDIT)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/spec/speculative.cpp | 201 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 201 insertions(+)
+
+diff --git a/src/spec/speculative.cpp b/src/spec/speculative.cpp
+index 469cf65..6196112 100644
+--- a/src/spec/speculative.cpp
++++ b/src/spec/speculative.cpp
+@@ -1131,6 +1131,186 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
+   }
+ }
+ 
++// `AXD_SPEC_AUDIT=1`: checks that sampled tokens follow the target distribution.
++//
++// Every output token is scored against the logit row it was sampled from. If token `t` is drawn from `p`, then
++// `-log p(t)` equals the entropy of `p` on average and `t` is the most likely token with chance `max(p)`. Afterwards the
++// whole answer is evaluated again as a plain chain from an empty KV cache, which shows whether branches, KV commits or
++// masks changed the distribution itself.
++class SpecAudit {
++ public:
++  struct Row {
++    int32_t tok = -1;
++    std::vector<std::pair<int32_t, float>> p;  // Support after `min_p`, normalized
++  };
++
++  static bool enabled() {
++    static const bool on = [] {
++      const char* e = getenv_axd_or_vxd("AXD_SPEC_AUDIT", "VXD_SPEC_AUDIT");
++      return e && std::atoi(e) != 0;
++    }();
++    return on;
++  }
++
++  SpecAudit(engine::HybridDenseEngine& target, float temperature, float min_p)
++      : target_(target), inv_t_(1.0f / temperature), min_p_(min_p),
++        logits_(static_cast<size_t>(target.spec().n_vocab)) {}
++
++  void observe(int row, int32_t tok, bool branch = false) {
++    rows_.push_back(read_row(row, tok));
++    branch_.push_back(branch);
++  }
++
++  // `context` and `tokens`: everything whose KV rows are committed, plus the last sampled token.
++  void report(std::span<const int32_t> prompt, std::span<const int32_t> tokens) {
++    const size_t n = std::min(tokens.size(), rows_.size());
++    if (n < 2) return;
++    std::vector<Row> chain;
++    chain.reserve(n);
++    target_.reset_kv();
++    target_.prefill(prompt, nullptr, {}, /*keep_device_logits=*/true);
++    chain.push_back(read_row(0, tokens[0]));
++    const size_t n_commit = static_cast<size_t>(std::max<int>(0, static_cast<int>(tokens.size()) - 1));
++    std::array<int32_t, engine::kMaxSpecWindow> argmax{};
++    for (size_t i = 0; i < n_commit;) {
++      const int m = static_cast<int>(std::min<size_t>(16, n_commit - i));
++      engine::TreeWindow tw;
++      std::vector<int32_t> path;
++      for (int k = 0; k < m; ++k) {
++        tw.tokens.push_back(tokens[i + static_cast<size_t>(k)]);
++        tw.parent.push_back(k - 1);
++        path.push_back(k);
++      }
++      target_.evaluate_tree(tw, argmax.data(), nullptr, nullptr, /*keep_device_logits=*/true);
++      for (int k = 0; k < m && chain.size() < n; ++k) chain.push_back(read_row(k, tokens[chain.size()]));
++      target_.commit_tree_path(path);
++      i += static_cast<size_t>(m);
++    }
++
++    Totals t;
++    for (size_t i = 0; i < std::min(n, chain.size()); ++i) t.add(rows_[i], chain[i], tokens[i], branch_[i]);
++    static std::mutex mu;
++    static Totals all;
++    std::lock_guard<std::mutex> lk(mu);
++    all.merge(t);
++    t.print("answer");
++    all.print("total");
++  }
++
++ private:
++  struct Mean {
++    double n = 0.0, sum = 0.0, sq = 0.0;
++    void add(double x) { n += 1.0; sum += x; sq += x * x; }
++    void merge(const Mean& o) { n += o.n; sum += o.sum; sq += o.sq; }
++    double mean() const { return n > 0.0 ? sum / n : 0.0; }
++    double se() const { return n > 1.0 ? std::sqrt(std::max(0.0, sq / n - mean() * mean()) / n) : 0.0; }
++  };
++
++  struct Totals {
++    Mean own_nll, own_top1;            // Sampling against the row the token came from (expected 0)
++    Mean branch_nll, branch_top1;      // The same for tokens after an accepted branch
++    Mean chain_nll, chain_top1;        // Sampling against the chain evaluation (expected 0 up to rounding noise)
++    Mean kl, tv;                       // Distance between the two evaluations
++    Mean kl_branch;
++    double outside = 0.0, outside_chain = 0.0, token_mismatch = 0.0, tv_large = 0.0;
++
++    void add(const Row& own, const Row& chain, int32_t tok, bool branch) {
++      if (own.tok != tok) token_mismatch += 1.0;
++      score(own, tok, own_nll, own_top1, outside);
++      if (branch) {
++        double ignore = 0.0;
++        score(own, tok, branch_nll, branch_top1, ignore);
++      }
++      score(chain, tok, chain_nll, chain_top1, outside_chain);
++      double d_kl = 0.0;
++      double d_tv = 0.0;
++      double seen = 0.0;
++      for (const auto& [id, p] : own.p) {
++        const double c = find(chain, id);
++        d_kl += p * std::log(p / std::max(c, 1e-3));
++        d_tv += std::abs(p - c);
++        seen += c;
++      }
++      d_tv = 0.5 * (d_tv + std::max(0.0, 1.0 - seen));
++      kl.add(d_kl);
++      if (branch) kl_branch.add(d_kl);
++      tv.add(d_tv);
++      if (d_tv > 0.3) tv_large += 1.0;
++    }
++    void merge(const Totals& o) {
++      own_nll.merge(o.own_nll); own_top1.merge(o.own_top1);
++      branch_nll.merge(o.branch_nll); branch_top1.merge(o.branch_top1);
++      chain_nll.merge(o.chain_nll); chain_top1.merge(o.chain_top1);
++      kl.merge(o.kl); tv.merge(o.tv); kl_branch.merge(o.kl_branch);
++      outside += o.outside; outside_chain += o.outside_chain;
++      token_mismatch += o.token_mismatch; tv_large += o.tv_large;
++    }
++    void print(const char* name) const {
++      std::fprintf(stderr,
++                   "[SPEC_AUDIT %s n=%.0f | own nll-H %+.4f+-%.4f top1 %+.4f+-%.4f outside %.0f | "
++                   "branch n=%.0f nll-H %+.4f+-%.4f top1 %+.4f+-%.4f | "
++                   "chain nll-H %+.4f+-%.4f top1 %+.4f+-%.4f outside %.0f | "
++                   "kl %.5f+-%.5f kl_branch %.5f+-%.5f tv %.5f tv>0.3 %.0f | mismatch %.0f]\n",
++                   name, own_nll.n, own_nll.mean(), own_nll.se(), own_top1.mean(), own_top1.se(), outside,
++                   branch_nll.n, branch_nll.mean(), branch_nll.se(), branch_top1.mean(), branch_top1.se(),
++                   chain_nll.mean(), chain_nll.se(), chain_top1.mean(), chain_top1.se(), outside_chain,
++                   kl.mean(), kl.se(), kl_branch.mean(), kl_branch.se(), tv.mean(), tv_large, token_mismatch);
++      std::fflush(stderr);
++    }
++
++   private:
++    static double find(const Row& r, int32_t id) {
++      for (const auto& [i, p] : r.p) {
++        if (i == id) return p;
++      }
++      return 0.0;
++    }
++    static void score(const Row& r, int32_t tok, Mean& nll, Mean& top1, double& outside) {
++      double h = 0.0;
++      double p_max = 0.0;
++      int32_t best = -1;
++      for (const auto& [id, p] : r.p) {
++        h -= p * std::log(p);
++        if (p > p_max) {
++          p_max = p;
++          best = id;
++        }
++      }
++      const double p_tok = find(r, tok);
++      if (p_tok <= 0.0) {
++        outside += 1.0;
++        return;
++      }
++      nll.add(-std::log(p_tok) - h);
++      top1.add((tok == best ? 1.0 : 0.0) - p_max);
++    }
++  };
++
++  Row read_row(int row, int32_t tok) {
++    target_.copy_logit_row(row, logits_.data());
++    const float top = *std::max_element(logits_.begin(), logits_.end());
++    const float cut = min_p_ > 0.0f ? std::log(min_p_) : -20.0f;
++    Row r;
++    r.tok = tok;
++    double z = 0.0;
++    for (size_t i = 0; i < logits_.size(); ++i) {
++      const float d = (logits_[i] - top) * inv_t_;
++      if (d < cut) continue;
++      r.p.emplace_back(static_cast<int32_t>(i), std::exp(d));
++      z += r.p.back().second;
++    }
++    for (auto& e : r.p) e.second = static_cast<float>(e.second / z);
++    return r;
++  }
++
++  engine::HybridDenseEngine& target_;
++  float inv_t_;
++  float min_p_;
++  std::vector<float> logits_;
++  std::vector<Row> rows_;
++  std::vector<bool> branch_;
++};
++
+ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+                                 engine::HybridDenseEngine* companion_drafter,
+                                 std::span<const int32_t> prompt,
+@@ -1223,6 +1403,10 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+   const bool use_drawn_tree = drawn_tree_env && !det_draft && use_gpu_spec_sample && dflash2_sparse && !has_grammar;
+   const int M_cap = std::clamp(cfg.window_size, 1, engine::kMaxSpecWindow);
+   std::mt19937_64 rng(cfg.seed);
++  std::unique_ptr<SpecAudit> audit;
++  if (SpecAudit::enabled() && use_gpu_spec_sample && !has_grammar && cfg.mm_spans.empty()) {
++    audit = std::make_unique<SpecAudit>(target, cfg.temperature, cfg.min_p);
++  }
+   std::unordered_map<int32_t, int> gen_counts;
+   std::unordered_set<int32_t> seen_all;
+   if (std::abs(cfg.repetition_penalty - 1.0f) > 1e-6f) {
+@@ -1401,6 +1585,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+     draft_cal = reg.table[&target][greedy ? 0 : 1];
+   }
+ 
++  if (audit) audit->observe(0, cur_tok);
+   res.tokens.push_back(cur_tok);
+   record_generated_tok(cur_tok);
+   prose_state.push(cur_tok);
+@@ -2319,6 +2504,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+           (void)companion_drafter->decode_one(cur_tok, nullptr);
+         }
+       }
++      if (audit) audit->observe(0, nxt);
+       if (recycling) {
+         recycling->record_transition(prev_root_tok, cur_tok, nxt, -1, true, false);
+       }
+@@ -2583,6 +2769,15 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+                                         acc_flags, M, prev_root_tok);
+     }
+ 
++    if (audit) {
++      bool branch = false;  // Behind a node that does not directly follow its parent's row
++      for (size_t i = 0; i < accepted_nodes.size(); ++i) {
++        const bool last = i + 1 == accepted_nodes.size();
++        if (i > 0 && accepted_nodes[i] != accepted_nodes[i - 1] + 1) branch = true;
++        audit->observe(accepted_nodes[i], last ? bonus_tok : tree.tokens[static_cast<size_t>(accepted_nodes[i + 1])], branch);
++      }
++    }
++
+     bool mid_tree_stop = false;
+     for (size_t i = 1; i < accepted_nodes.size(); ++i) {
+       const int32_t tok_i = tree.tokens[static_cast<size_t>(accepted_nodes[i])];
+@@ -2780,6 +2975,12 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+   const auto tg1 = std::chrono::steady_clock::now();
+   res.gen_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
+   res.committed_kv_len = target.seq_len();
++  if (audit && prompt.size() <= 8192 && !res.stopped_by_callback) {
++    if (dflash_drafter) target.configure_target_taps(dflash_drafter->spec().target_layer_ids, {});
++    audit->report(prompt, res.tokens);
++    // The chain leaves the same tokens in the KV cache.
++    if (target.seq_len() > res.committed_kv_len) target.truncate_kv(res.committed_kv_len);
++  }
+   if (dflash_drafter) {
+     res.draft_ms = std::max(0.0, dflash_drafter->total_draft_ms() - df_ms0);
+   }
+-- 
+2.54.0.windows.1
+

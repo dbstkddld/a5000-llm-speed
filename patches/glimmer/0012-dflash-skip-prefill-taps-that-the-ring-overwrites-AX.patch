@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbstkddld <204386382+dbstkddld@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:00:00 +0900
+Subject: [PATCH] dflash: skip prefill taps that the ring overwrites
+ (AXD_TAP_TAIL), 1024-token prefill chunks
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/engine/engine_backend.h        |  3 ++-
+ src/engine/fitq1_engine_backend.cu | 13 +++++++++----
+ src/engine/hybrid_engine.cu        |  8 ++++----
+ src/engine/hybrid_engine.h         |  6 ++++--
+ src/spec/dflash_drafter.cu         |  9 +++++++++
+ src/spec/dflash_drafter.h          |  3 +++
+ src/spec/speculative.cpp           | 10 +++++++++-
+ 7 files changed, 40 insertions(+), 12 deletions(-)
+
+diff --git a/src/engine/engine_backend.h b/src/engine/engine_backend.h
+index d9dcc25..528e03e 100644
+--- a/src/engine/engine_backend.h
++++ b/src/engine/engine_backend.h
+@@ -125,8 +125,9 @@ class EngineBackend {
+ 
+   virtual void prefetch_layer0_dma() = 0;
+ 
++  // Prefill chunks that end at or before `min_prefill_tap_pos` may skip tap packing and the callback.
+   virtual void configure_target_taps(std::span<const int32_t> layer_ids,
+-                                     PrefillTapCallback on_prefill_chunk) = 0;
++                                     PrefillTapCallback on_prefill_chunk, int min_prefill_tap_pos) = 0;
+   virtual const uint16_t* tap_buffer_bf16() const = 0;
+   virtual int tap_concat_dim() const = 0;
+ 
+diff --git a/src/engine/fitq1_engine_backend.cu b/src/engine/fitq1_engine_backend.cu
+index 0f91b4c..43935a7 100644
+--- a/src/engine/fitq1_engine_backend.cu
++++ b/src/engine/fitq1_engine_backend.cu
+@@ -1857,11 +1857,12 @@ class Fitq1EngineBackend final : public EngineBackend {
+   }
+ 
+   void configure_target_taps(std::span<const int32_t> layer_ids,
+-                             PrefillTapCallback on_prefill_chunk) override {
++                             PrefillTapCallback on_prefill_chunk, int min_prefill_tap_pos) override {
+     AXD_F1_CK(cudaSetDevice(cfg_.device));
+     const bool same = (layer_ids.size() == tap_layer_ids_.size()) &&
+                       std::equal(layer_ids.begin(), layer_ids.end(), tap_layer_ids_.begin());
+     on_prefill_tap_chunk_ = std::move(on_prefill_chunk);
++    prefill_tap_min_pos_ = min_prefill_tap_pos;
+     if (same && (layer_ids.empty() || d_tap_bf16_ != nullptr)) return;
+     invalidate_cuda_graphs();
+     tap_layer_ids_.assign(layer_ids.begin(), layer_ids.end());
+@@ -2069,11 +2070,13 @@ class Fitq1EngineBackend final : public EngineBackend {
+         seq_len_ = cur_seq;
+         max_seq_since_reset_ = cur_max_seq;
+       }
+-      if (on_prefill_tap_chunk_ && d_tap_bf16_ != nullptr) {
++      const bool taps_packed = !(chunk > 16 && prefill_taps_unused(chunk_start_pos + chunk));
++      if (on_prefill_tap_chunk_ && d_tap_bf16_ != nullptr && taps_packed) {
+         AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
+         const size_t tap_row_elems = tap_layer_ids_.size() * static_cast<size_t>(spec_.n_embd);
+         for (int sub = 0; sub < chunk; sub += kPrefillChunkSize) {
+           const int n_sub = std::min(kPrefillChunkSize, chunk - sub);
++          if (prefill_taps_unused(chunk_start_pos + sub + n_sub)) continue;
+           on_prefill_tap_chunk_(d_tap_bf16_ + static_cast<size_t>(sub) * tap_row_elems,
+                                 chunk_start_pos + sub, n_sub);
+         }
+@@ -3915,7 +3918,7 @@ class Fitq1EngineBackend final : public EngineBackend {
+             d_x_, spec_.n_embd, d_ffn_accum_, spec_.n_embd, nullptr, 0,
+             ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
+             rt.d_layer_scalar, spec_.n_embd, post_eps, spec_.norm_add_unit_offset);
+-        if (d_tap_bf16_ != nullptr && !tap_layer_ids_.empty()) {
++        if (d_tap_bf16_ != nullptr && !tap_layer_ids_.empty() && !(is_prefill_chunk && prefill_taps_unused(prefix_before + M))) {
+           const int num_taps = static_cast<int>(tap_layer_ids_.size());
+           for (int ts = 0; ts < num_taps; ++ts) {
+             if (tap_layer_ids_[static_cast<size_t>(ts)] == l) {
+@@ -4119,7 +4122,7 @@ class Fitq1EngineBackend final : public EngineBackend {
+       dp_toc(dp_post);
+ 
+       // Capture DFlash Target Taps if enabled
+-      if (d_tap_bf16_ != nullptr && !tap_layer_ids_.empty()) {
++      if (d_tap_bf16_ != nullptr && !tap_layer_ids_.empty() && !(is_prefill_chunk && prefill_taps_unused(prefix_before + M))) {
+         const int num_taps = static_cast<int>(tap_layer_ids_.size());
+         for (int ts = 0; ts < num_taps; ++ts) {
+           if (tap_layer_ids_[static_cast<size_t>(ts)] == l) {
+@@ -4663,6 +4666,8 @@ class Fitq1EngineBackend final : public EngineBackend {
+   uint16_t* d_tap_bf16_ = nullptr;
+   size_t d_tap_alloc_bytes_ = 0;
+   PrefillTapCallback on_prefill_tap_chunk_;
++  int prefill_tap_min_pos_ = 0;
++  bool prefill_taps_unused(int end_pos) const { return end_pos <= prefill_tap_min_pos_; }
+ 
+   std::unique_ptr<vx::mistral5::fitq1_cpu::Fitq1DenseFfnCpuPool> cpu_pool_;
+ 
+diff --git a/src/engine/hybrid_engine.cu b/src/engine/hybrid_engine.cu
+index d302c4e..d81bd21 100644
+--- a/src/engine/hybrid_engine.cu
++++ b/src/engine/hybrid_engine.cu
+@@ -5040,7 +5040,7 @@ class GgufEngineBackend final : public EngineBackend {
+   }
+ 
+   void configure_target_taps(std::span<const int32_t> layer_ids,
+-                             PrefillTapCallback on_prefill_chunk) override {
++                             PrefillTapCallback on_prefill_chunk, int /*min_prefill_tap_pos*/) override {
+     AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
+     const bool same_layers =
+         (layer_ids.size() == impl_->tap_layer_ids.size()) &&
+@@ -5331,7 +5331,7 @@ class PipelineEngineBackend final : public EngineBackend {
+     return stages_.back()->sample_gpu_residual_row(row, t, mp, rmax, rZ, sub, u, rm, mw);
+   }
+   void prefetch_layer0_dma() override { stages_.front()->prefetch_layer0_dma(); }
+-  void configure_target_taps(std::span<const int32_t>, PrefillTapCallback) override {}
++  void configure_target_taps(std::span<const int32_t>, PrefillTapCallback, int) override {}
+   const uint16_t* tap_buffer_bf16() const override { return nullptr; }
+   int tap_concat_dim() const override { return 0; }
+   SharedHeadView shared_output_head() const override { return stages_.back()->shared_output_head(); }
+@@ -5552,8 +5552,8 @@ void HybridDenseEngine::commit_tree_path(std::span<const int32_t> accepted_nodes
+ void HybridDenseEngine::prefetch_layer0_dma() { backend_->prefetch_layer0_dma(); }
+ 
+ void HybridDenseEngine::configure_target_taps(std::span<const int32_t> layer_ids,
+-                                              PrefillTapCallback on_prefill_chunk) {
+-  backend_->configure_target_taps(layer_ids, std::move(on_prefill_chunk));
++                                              PrefillTapCallback on_prefill_chunk, int min_prefill_tap_pos) {
++  backend_->configure_target_taps(layer_ids, std::move(on_prefill_chunk), min_prefill_tap_pos);
+ }
+ 
+ const uint16_t* HybridDenseEngine::tap_buffer_bf16() const { return backend_->tap_buffer_bf16(); }
+diff --git a/src/engine/hybrid_engine.h b/src/engine/hybrid_engine.h
+index bb4e110..55c1562 100644
+--- a/src/engine/hybrid_engine.h
++++ b/src/engine/hybrid_engine.h
+@@ -29,7 +29,7 @@ struct Fitq1DenseWeights;
+ namespace axd::engine {
+ 
+ inline constexpr int kMaxSpecWindow = 32;
+-inline constexpr int kPrefillChunkSize = 512;
++inline constexpr int kPrefillChunkSize = 1024;
+ inline constexpr int kMaxBatchSlots = 32;
+ inline constexpr int kMaxBatchTokens = 256;
+ 
+@@ -278,7 +278,9 @@ class HybridDenseEngine {
+   void prefetch_layer0_dma();
+ 
+   // Configures 0-indexed target layer exit taps (e.g. `{1, 12, 23, 35, 46, 57}` for Gemma 4 31B DFlash).
+-  void configure_target_taps(std::span<const int32_t> layer_ids, PrefillTapCallback on_prefill_chunk = {});
++  // Prefill chunks that end at or before `min_prefill_tap_pos` may skip tap packing and the callback.
++  void configure_target_taps(std::span<const int32_t> layer_ids, PrefillTapCallback on_prefill_chunk = {},
++                             int min_prefill_tap_pos = 0);
+ 
+   // Device pointer to `[M, num_taps * n_embd]` BF16 (`uint16_t`) concatenated hidden states from the last step.
+   const uint16_t* tap_buffer_bf16() const;
+diff --git a/src/spec/dflash_drafter.cu b/src/spec/dflash_drafter.cu
+index 85b16f5..ffa8e27 100644
+--- a/src/spec/dflash_drafter.cu
++++ b/src/spec/dflash_drafter.cu
+@@ -2195,6 +2195,15 @@ bool DFlashDrafter::can_reuse_kv_prefix(int prefix_len) const {
+   return can_reuse_slot_kv_prefix(0, prefix_len);
+ }
+ 
++int DFlashDrafter::tap_tail_tokens() const {
++  int cap = 0;
++  for (const auto& lg : impl_->layers) {
++    if (!lg.is_sliding) return 0;
++    cap = std::max(cap, lg.swa_ring_cap);
++  }
++  return cap;
++}
++
+ void DFlashDrafter::reset_slot_kv(int slot_id) {
+   if (slot_id < 0 || slot_id >= impl_->max_slots) {
+     vx::fail("DFlashDrafter::reset_slot_kv: slot {} out of [0, {})", slot_id, impl_->max_slots);
+diff --git a/src/spec/dflash_drafter.h b/src/spec/dflash_drafter.h
+index 3524427..9c93288 100644
+--- a/src/spec/dflash_drafter.h
++++ b/src/spec/dflash_drafter.h
+@@ -146,6 +146,9 @@ class DFlashDrafter {
+   void reset_kv();
+   void truncate_kv(int new_len);
+   bool can_reuse_kv_prefix(int prefix_len) const;
++  // Number of trailing prompt tokens whose taps the KV rings still hold once the prompt is read. Taps of earlier tokens are
++  // overwritten before the first draft. 0: some layer keeps the full context, so every tap is needed.
++  int tap_tail_tokens() const;
+   void reset_slot_kv(int slot_id);
+   void truncate_slot_kv(int slot_id, int new_len);
+   bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len) const;
+diff --git a/src/spec/speculative.cpp b/src/spec/speculative.cpp
+index 8b882be..e5ff5b9 100644
+--- a/src/spec/speculative.cpp
++++ b/src/spec/speculative.cpp
+@@ -1339,11 +1339,19 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+   }
+ 
+   if (dflash_drafter) {
++    // A drafter whose layers are all sliding-window computes each cache row from that token's taps alone, so rows that the
++    // rest of the prompt overwrites need not be computed at all. `AXD_TAP_TAIL=0` reads every token (measurements).
++    static const bool tap_tail_env = [] {
++      const char* e = getenv_axd_or_vxd("AXD_TAP_TAIL", "VXD_TAP_TAIL");
++      return !e || std::atoi(e) != 0;
++    }();
++    const int tail = tap_tail_env ? dflash_drafter->tap_tail_tokens() : 0;
+     target.configure_target_taps(
+         dflash_drafter->spec().target_layer_ids,
+         [dflash_drafter](const uint16_t* d_taps, int start_pos, int count) {
+           dflash_drafter->ingest_contiguous_taps(d_taps, start_pos, count);
+-        });
++        },
++        tail > 0 ? std::max(0, static_cast<int>(prompt.size()) - tail) : 0);
+   }
+   struct TapCallbackCleanup {
+     engine::HybridDenseEngine& tgt;
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbstkddld <204386382+dbstkddld@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:00:00 +0900
+Subject: [PATCH] fitq: pick the lean variant per matrix shape
+ (AXD_FITQ_LEAN=7)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kern/gpu_fitq1.cu | 32 ++++++++++++++++++++++++++------
+ 1 file changed, 26 insertions(+), 6 deletions(-)
+
+diff --git a/src/kern/gpu_fitq1.cu b/src/kern/gpu_fitq1.cu
+index 82e11a2..2ecde1f 100644
+--- a/src/kern/gpu_fitq1.cu
++++ b/src/kern/gpu_fitq1.cu
+@@ -6584,14 +6584,15 @@ inline void fitq1_ensure_carveout_100(KernelFn fn, std::array<uint8_t, 16>& done
+ 
+ // `AXD_FITQ_LEAN=0` falls back to the stock 128x16 kernel; `AXD_FITQ_GZ` overrides the Split-K count of the lean path.
+ // `AXD_FITQ_LEAN=2` / `3`: four weight stages with 4 / 5 CTAs per SM (1 = two stages). `4`..`6`: `1`..`3` with pair decode.
++// `7` (default) picks stages, CTAs per SM and splits per matrix shape from `axd lean-bench` on a 64-SM A5000.
+ struct Fitq1LeanEnv {
+-  int mode = 1;
++  int mode = 7;
+   int gz_small = 0;
+ };
+ inline Fitq1LeanEnv& fitq1_lean_env() {
+   static Fitq1LeanEnv e = [] {
+     Fitq1LeanEnv v;
+-    if (const char* p = std::getenv("AXD_FITQ_LEAN"); p && *p) v.mode = std::clamp(std::atoi(p), 0, 6);
++    if (const char* p = std::getenv("AXD_FITQ_LEAN"); p && *p) v.mode = std::clamp(std::atoi(p), 0, 7);
+     if (const char* p = std::getenv("AXD_FITQ_GZ"); p && *p) v.gz_small = std::atoi(p);
+     return v;
+   }();
+@@ -6858,7 +6859,10 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
+     }
+     if (use_lean) {
+       int gz_env = fitq1_lean_env().gz_small;
+-      if (gz_env <= 0 && gz > 1 && K >= 16384) gz_env = 8;  // Few long rows (`ffn_down`): shorter blocks, no idle tail
++      if (gz_env <= 0 && fitq1_lean_env().mode == 7) {
++        if (code == kCodeT6 || m_blks128 < sms) gz_env = 1;  // The deep pipeline keeps few long rows busy without a split
++        if (K >= 16384) gz_env = (code == kCodeT6) ? 1 : ((R <= 16) ? 2 : 4);
++      } else if (gz_env <= 0 && gz > 1 && K >= 16384) gz_env = 8;  // Few long rows (`ffn_down`): shorter blocks, no idle tail
+       if (gz_env > 0) {
+         gz = 1;
+         const int cand = std::min({gz_env, kWsCapRows / std::max(1, R), K >> 7});
+@@ -6923,7 +6927,17 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
+                 streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs);
+           }
+         };
++        const bool tall = M > Fitq1SplitKScratch::kAllocRows;
+         switch (fitq1_lean_env().mode) {
++          case 7:
++            if (R > 16) {
++              if (tall) launch_lean.template operator()<2, 4, true, 4>();
++              else launch_lean.template operator()<4, 4, true, 4>();
++            } else {
++              if (tall || K >= 16384) launch_lean.template operator()<4, 5, true, 2>();
++              else launch_lean.template operator()<4, 4, true, 2>();
++            }
++            break;
+           case 6:
+             if (R > 16) launch_lean.template operator()<4, 4, true, 4>();
+             else launch_lean.template operator()<4, 5, true, 2>();
+@@ -7496,13 +7510,13 @@ int run_fitq1_lean_bench(int dev) {
+         return static_cast<double>(ms) / n;
+       };
+       std::vector<float> h0(static_cast<size_t>(kR) * sh.M), h1(h0.size());
+-      std::array<bool, 7> same;
++      std::array<bool, 8> same;
+       same.fill(true);
+       for (const int R : {16, 11, 8, 32, 19}) {
+         (void)run(d_y0, R, 1, 0, 0);
+         const size_t nb = static_cast<size_t>(R) * sh.M * sizeof(float);
+         VX_CK(cudaMemcpy(h0.data(), d_y0, nb, cudaMemcpyDeviceToHost));
+-        for (int mode = 1; mode <= 6; ++mode) {
++        for (int mode = 1; mode <= 7; ++mode) {
+           for (const int gz : {0, 3}) {
+             (void)run(d_y1, R, 1, mode, gz);
+             VX_CK(cudaMemcpy(h1.data(), d_y1, nb, cudaMemcpyDeviceToHost));
+@@ -7514,7 +7528,7 @@ int run_fitq1_lean_bench(int dev) {
+       const double t0 = run(d_y0, 16, n, 0, 0);
+       std::printf(" %-8s W=%d stock %.3f ms (%.0f GB/s) R24 %.3f R32 %.3f\n", sh.name, W, t0, gb / t0 * 1e3,
+                   run(d_y0, 24, n / 2, 0, 0), run(d_y0, 32, n / 2, 0, 0));
+-      for (int mode = 1; mode <= 6; ++mode) {
++      for (int mode = 1; mode <= 7; ++mode) {
+         const bool ok = same[static_cast<size_t>(mode)];
+         if (!ok) ++failures;
+         const double t1 = run(d_y1, 16, n, mode, 0);
+@@ -7522,6 +7536,12 @@ int run_fitq1_lean_bench(int dev) {
+                     gb / t1 * 1e3, run(d_y1, 8, n / 2, mode, 0), run(d_y1, 24, n / 2, mode, 0), run(d_y1, 32, n / 2, mode, 0));
+         if (sh.M <= Fitq1SplitKScratch::kAllocRows) {
+           for (const int gz : {1, 2, 3, 4, 5, 6, 8}) std::printf(" gz%d %.3f", gz, run(d_y1, 16, n / 2, mode, gz));
++          if (mode == 5) {
++            for (const int R : {24, 32}) {
++              std::printf(" | R%d:", R);
++              for (const int gz : {1, 2, 3, 4}) std::printf(" gz%d %.3f", gz, run(d_y1, R, n / 2, mode, gz));
++            }
++          }
+         }
+         std::printf("\n");
+       }
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbstkddld <204386382+dbstkddld@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:00:00 +0900
+Subject: [PATCH] fitq: four weight stages in flight in the lean kernel
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kern/gpu_fitq1.cu  | 147 ++++++++++++++++++++++++++++-------------
+ src/kern/gpu_fitq1.cuh |   2 +-
+ 2 files changed, 101 insertions(+), 48 deletions(-)
+
+diff --git a/src/kern/gpu_fitq1.cu b/src/kern/gpu_fitq1.cu
+index 0f6cf8e..c52c408 100644
+--- a/src/kern/gpu_fitq1.cu
++++ b/src/kern/gpu_fitq1.cu
+@@ -476,7 +476,8 @@ struct Fitq1SplitKScratch {
+   static constexpr int kMaxSplits = 4;
+   static constexpr int kMaxR = 32;
+   static constexpr int kMaxRows = 12288;
+-  int32_t* d_ws = nullptr;       // [kMaxSplits * kMaxR * kMaxRows] = 6.0 MiB (int32 -> bit-exact deterministic!)
++  static constexpr int kAllocRows = 13312;  // The lean kernel also splits the fused QKV matrix
++  int32_t* d_ws = nullptr;       // [kMaxSplits * kMaxR * kAllocRows] = 6.5 MiB (int32 -> bit-exact deterministic!)
+   unsigned int* d_cnt = nullptr; // [kMaxRows / 16] = 3 KiB (auto-resets to 0 via atomicInc(..., gz - 1)!)
+ };
+ 
+@@ -495,8 +496,8 @@ inline Fitq1SplitKScratch get_fitq1_splitk_scratch(cudaStream_t s = nullptr) {
+     }
+     const size_t ws_b = static_cast<size_t>(Fitq1SplitKScratch::kMaxSplits) *
+                         static_cast<size_t>(Fitq1SplitKScratch::kMaxR) *
+-                        static_cast<size_t>(Fitq1SplitKScratch::kMaxRows) * sizeof(int32_t);
+-    const size_t cnt_b = static_cast<size_t>(Fitq1SplitKScratch::kMaxRows / 16) * sizeof(unsigned int);
++                        static_cast<size_t>(Fitq1SplitKScratch::kAllocRows) * sizeof(int32_t);
++    const size_t cnt_b = static_cast<size_t>(Fitq1SplitKScratch::kAllocRows / 16) * sizeof(unsigned int);
+     if (cudaMalloc(&sc.d_ws, ws_b) != cudaSuccess || cudaMalloc(&sc.d_cnt, cnt_b) != cudaSuccess) {
+       (void)cudaGetLastError();
+       if (sc.d_ws) { (void)cudaFree(sc.d_ws); sc.d_ws = nullptr; }
+@@ -4530,8 +4531,10 @@ struct Fitq1LeanPlan {
+   }
+ };
+ 
+-template <int CODE, bool SPLIT_Z = false>
+-__global__ void __launch_bounds__(256, 4) m5_fitq1_packed_imma_128x16_lean_kernel(
++// `NS` = weight stages in shared memory. 2: one stage in flight. 4: three smaller stages in flight, which hides more GDDR6
++// latency per CTA. `MINB` = CTAs per SM (5 needs <= 48 registers).
++template <int CODE, bool SPLIT_Z = false, int NS = 2, int MINB = 4>
++__global__ void __launch_bounds__(256, MINB) m5_fitq1_packed_imma_128x16_lean_kernel(
+     const uint32_t* __restrict__ streams, const uint16_t* __restrict__ s_row,
+     const uint32_t* __restrict__ out_signs, float unit, int rot_out,
+     const int8_t* __restrict__ x_i8, const float* __restrict__ x_scale,
+@@ -4543,16 +4546,17 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_imma_128x16_lean_kerne
+   static_assert(T::is_split && T::W_c == 16 && T::L == 32 && !T::is_q2, "lean kernel: t4 / t5 / t6 only");
+   constexpr int NTILES = 2;
+   constexpr int kMaxR = 16;
+-  constexpr int kWTiles = (T::W <= 40) ? 4 : 2;
++  static_assert(NS == 2 || NS == 4);
++  constexpr int kWTiles = (NS == 2 && T::W <= 40) ? 4 : 2;
+   constexpr int kSubSteps = 8 / kWTiles;
+   constexpr int kStageBytes = kWTiles * T::W * 4;
+   constexpr int kTileBytes = T::W * 4;
+-  constexpr int kChunks = kStageBytes >> 4;            // 32 (t4), 40 (t5), 24 (t6)
++  constexpr int kChunks = kStageBytes >> 4;            // NS = 2: 32 (t4), 40 (t5), 24 (t6); NS = 4: 16, 20, 24
+   constexpr int kBPitch = 144;
+   constexpr int kBStage = kMaxR * kBPitch;
+   union SmemUnion {
+     struct {
+-      alignas(16) uint32_t tile[8][2][kWTiles * T::W];
++      alignas(16) uint32_t tile[8][NS][kWTiles * T::W];
+       alignas(16) int8_t b[2][kMaxR][kBPitch];
+     } kloop;
+     float ep[16][132];
+@@ -4657,19 +4661,54 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_imma_128x16_lean_kerne
+       }
+       if constexpr (kHasW) __syncwarp();
+     };
++    // NS = 4: a stage is refilled with the same quarter of the next 128 columns as soon as it was multiplied.
++    auto deep_step = [&]<int S, int P, bool LAST>() {
++      mma_pair.template operator()<S * kStageBytes, P * kBStage + S * 32>();
++      if constexpr (!LAST) {
++        __syncwarp();
++        issue_w.template operator()<S, (P + 1) * 4 + S>();
++        if constexpr (S == 0) {
++          if (b_loader) fitq1_cp16_ca_imm<(P ^ 1) * kBStage, (P + 1) * 128>(b_dst0, b_src, b_bytes);
++        }
++        asm volatile("cp.async.commit_group;\n");
++        asm volatile("cp.async.wait_group 3;\n");
++        __syncwarp();
++      } else if constexpr (S < 3) {
++        asm volatile("cp.async.wait_group %0;\n" :: "n"(2 - S));
++        __syncwarp();
++      }
++    };
+     auto iter = [&]<int P, bool LAST>() {
++      if constexpr (NS == 4) {
++        deep_step.template operator()<0, P, LAST>();
++        deep_step.template operator()<1, P, LAST>();
++        deep_step.template operator()<2, P, LAST>();
++        deep_step.template operator()<3, P, LAST>();
++        return;
++      } else {
+       sub_step.template operator()<0, P, LAST>();
+       sub_step.template operator()<1, P, LAST>();
+       if constexpr (kSubSteps == 4) {
+         sub_step.template operator()<2, P, LAST>();
+         sub_step.template operator()<3, P, LAST>();
+       }
++      }
+     };
+ 
+     issue_w.template operator()<0, 0>();
+     if (b_loader) fitq1_cp16_ca_imm<0, 0>(b_dst0, b_src, b_bytes);
+     asm volatile("cp.async.commit_group;\n");
+-    asm volatile("cp.async.wait_group 0;\n");
++    if constexpr (NS == 4) {
++      issue_w.template operator()<1, 1>();
++      asm volatile("cp.async.commit_group;\n");
++      issue_w.template operator()<2, 2>();
++      asm volatile("cp.async.commit_group;\n");
++      issue_w.template operator()<3, 3>();
++      asm volatile("cp.async.commit_group;\n");
++      asm volatile("cp.async.wait_group 3;\n");
++    } else {
++      asm volatile("cp.async.wait_group 0;\n");
++    }
+     __syncthreads();
+     int n = i1 - i0;
+ #pragma unroll 1
+@@ -6399,23 +6438,23 @@ inline void fitq1_ensure_carveout_100(KernelFn fn, std::array<uint8_t, 16>& done
+ // ---- Host Launchers ----
+ 
+ // `AXD_FITQ_LEAN=0` falls back to the stock 128x16 kernel; `AXD_FITQ_GZ` overrides the Split-K count of the lean path.
++// `AXD_FITQ_LEAN=2` / `3`: four weight stages with 4 / 5 CTAs per SM (1 = two stages).
+ struct Fitq1LeanEnv {
+-  bool on = true;
++  int mode = 1;
+   int gz_small = 0;
+-  int gz_large = 0;
+ };
+ inline Fitq1LeanEnv& fitq1_lean_env() {
+   static Fitq1LeanEnv e = [] {
+     Fitq1LeanEnv v;
+-    if (const char* p = std::getenv("AXD_FITQ_LEAN"); p && *p) v.on = (std::atoi(p) != 0);
++    if (const char* p = std::getenv("AXD_FITQ_LEAN"); p && *p) v.mode = std::clamp(std::atoi(p), 0, 3);
+     if (const char* p = std::getenv("AXD_FITQ_GZ"); p && *p) v.gz_small = std::atoi(p);
+     return v;
+   }();
+   return e;
+ }
+ 
+-void fitq1_set_lean(bool on, int gz) {
+-  fitq1_lean_env().on = on;
++void fitq1_set_lean(int mode, int gz) {
++  fitq1_lean_env().mode = mode;
+   fitq1_lean_env().gz_small = gz;
+ }
+ 
+@@ -6644,7 +6683,7 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
+   const bool use_imma_128x128 = can_fuse_128 && (R >= 96) && (m_blks128 * ((R + 127) >> 7) >= sms * 2);
+   const bool use_imma_128x64 = can_fuse_128 && !use_imma_128x128 && (R >= 33);
+   const bool use_imma_128x16 = can_fuse_128 && (R <= 32) && (m_blks128 >= 16);
+-  const bool use_lean = use_imma_128x16 && fitq1_lean_env().on && (R >= 5) && (R <= 16) && ((K & 127) == 0) &&
++  const bool use_lean = use_imma_128x16 && fitq1_lean_env().mode > 0 && (R >= 5) && (R <= 16) && ((K & 127) == 0) &&
+                         (code >= kCodeT4) && (code <= kCodeT6);
+   const bool use_imma_ks = use_imma && !use_imma_128x128 && !use_imma_128x64 && !use_imma_128x16 &&
+                            (R <= 32) && ((M & 15) == 0);
+@@ -6672,12 +6711,12 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
+       }
+     }
+     if (use_lean) {
+-      int gz_env = (M <= Fitq1SplitKScratch::kMaxRows) ? fitq1_lean_env().gz_small : fitq1_lean_env().gz_large;
++      int gz_env = fitq1_lean_env().gz_small;
+       if (gz_env <= 0 && gz > 1 && K >= 16384) gz_env = 8;  // Few long rows (`ffn_down`): shorter blocks, no idle tail
+       if (gz_env > 0) {
+         gz = 1;
+         const int cand = std::min({gz_env, kWsCapRows / std::max(1, R), K >> 7});
+-        if (cand > 1 && M <= Fitq1SplitKScratch::kMaxRows) {
++        if (cand > 1 && M <= Fitq1SplitKScratch::kAllocRows) {
+           sc = get_fitq1_splitk_scratch(s);
+           if (sc.d_ws && sc.d_cnt) gz = cand;
+         }
+@@ -6722,18 +6761,26 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
+           streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs);
+     } else if (use_lean) {
+       if constexpr (C >= kCodeT4 && C <= kCodeT6) {
+-        static std::array<uint8_t, 16> c65_lean{};
+-        fitq1_ensure_carveout(m5_fitq1_packed_imma_128x16_lean_kernel<C, false>, 65, c65_lean, s);
+-        static std::array<uint8_t, 16> c65_lean_z{};
+-        fitq1_ensure_carveout(m5_fitq1_packed_imma_128x16_lean_kernel<C, true>, 65, c65_lean_z, s);
+-        if (gz > 1) {
+-          const dim3 grid(static_cast<unsigned>(m_blks128), static_cast<unsigned>(gz));
+-          m5_fitq1_packed_imma_128x16_lean_kernel<C, true><<<grid, 256, 0, s>>>(
+-              streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs,
+-              gz, sc.d_ws, sc.d_cnt);
+-        } else {
+-          m5_fitq1_packed_imma_128x16_lean_kernel<C, false><<<static_cast<unsigned>(m_blks128), 256, 0, s>>>(
+-              streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs);
++        auto launch_lean = [&]<int NS, int MINB>() {
++          constexpr int kCarve = (MINB == 5) ? 90 : 65;
++          static std::array<uint8_t, 16> cv{};
++          static std::array<uint8_t, 16> cv_z{};
++          fitq1_ensure_carveout(m5_fitq1_packed_imma_128x16_lean_kernel<C, false, NS, MINB>, kCarve, cv, s);
++          fitq1_ensure_carveout(m5_fitq1_packed_imma_128x16_lean_kernel<C, true, NS, MINB>, kCarve, cv_z, s);
++          if (gz > 1) {
++            const dim3 grid(static_cast<unsigned>(m_blks128), static_cast<unsigned>(gz));
++            m5_fitq1_packed_imma_128x16_lean_kernel<C, true, NS, MINB><<<grid, 256, 0, s>>>(
++                streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs,
++                gz, sc.d_ws, sc.d_cnt);
++          } else {
++            m5_fitq1_packed_imma_128x16_lean_kernel<C, false, NS, MINB><<<static_cast<unsigned>(m_blks128), 256, 0, s>>>(
++                streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs);
++          }
++        };
++        switch (fitq1_lean_env().mode) {
++          case 3: launch_lean.template operator()<4, 5>(); break;
++          case 2: launch_lean.template operator()<4, 4>(); break;
++          default: launch_lean.template operator()<2, 4>(); break;
+         }
+       }
+     } else if (use_imma_128x16) {
+@@ -7272,7 +7319,7 @@ int run_fitq1_lean_bench(int dev) {
+     VX_CK(cudaMemcpy(d_sum, h_sum.data(), sizeof(h_sum), cudaMemcpyHostToDevice));
+     for (const auto& [code, W] : codes) {
+       const double gb = static_cast<double>(sh.M) * sh.K / 256.0 * W * 4.0 / 1e9;
+-      auto run = [&](float* y, int R, int n, bool lean, int gz) {
++      auto run = [&](float* y, int R, int n, int lean, int gz) {
+         fitq1_set_lean(lean, gz);
+         Fitq1OutSeg4 seg{};
+         seg.y[0] = y; seg.end_row[0] = sh.M; seg.ldy[0] = sh.M; seg.nseg = 1;
+@@ -7291,27 +7338,33 @@ int run_fitq1_lean_bench(int dev) {
+         return static_cast<double>(ms) / n;
+       };
+       std::vector<float> h0(static_cast<size_t>(kR) * sh.M), h1(h0.size());
+-      bool same = true;
++      std::array<bool, 4> same{true, true, true, true};
+       for (const int R : {16, 11, 8}) {
+-        for (const int gz : {0, 3}) {
+-          (void)run(d_y0, R, 1, false, 0);
+-          (void)run(d_y1, R, 1, true, gz);
+-          const size_t nb = static_cast<size_t>(R) * sh.M * sizeof(float);
+-          VX_CK(cudaMemcpy(h0.data(), d_y0, nb, cudaMemcpyDeviceToHost));
+-          VX_CK(cudaMemcpy(h1.data(), d_y1, nb, cudaMemcpyDeviceToHost));
+-          if (std::memcmp(h0.data(), h1.data(), nb) != 0) same = false;
++        (void)run(d_y0, R, 1, 0, 0);
++        const size_t nb = static_cast<size_t>(R) * sh.M * sizeof(float);
++        VX_CK(cudaMemcpy(h0.data(), d_y0, nb, cudaMemcpyDeviceToHost));
++        for (int mode = 1; mode <= 3; ++mode) {
++          for (const int gz : {0, 3}) {
++            (void)run(d_y1, R, 1, mode, gz);
++            VX_CK(cudaMemcpy(h1.data(), d_y1, nb, cudaMemcpyDeviceToHost));
++            if (std::memcmp(h0.data(), h1.data(), nb) != 0) same[static_cast<size_t>(mode)] = false;
++          }
+         }
+       }
+-      if (!same) ++failures;
+       const int n = 200;
+-      const double t0 = run(d_y0, 16, n, false, 0);
+-      const double t1 = run(d_y1, 16, n, true, 0);
+-      std::printf(" [%s] %-8s W=%d stock %.3f ms (%.0f GB/s) lean %.3f ms (%.0f GB/s) x%.2f |", same ? "PASS" : "FAIL",
+-                  sh.name, W, t0, gb / t0 * 1e3, t1, gb / t1 * 1e3, t0 / t1);
+-      if (sh.M <= Fitq1SplitKScratch::kMaxRows) {
+-        for (const int gz : {1, 2, 3, 4, 5, 6, 8}) std::printf(" gz%d %.3f", gz, run(d_y1, 16, n / 2, true, gz));
+-      }
+-      std::printf("\n");
++      const double t0 = run(d_y0, 16, n, 0, 0);
++      std::printf(" %-8s W=%d stock %.3f ms (%.0f GB/s)\n", sh.name, W, t0, gb / t0 * 1e3);
++      for (int mode = 1; mode <= 3; ++mode) {
++        const bool ok = same[static_cast<size_t>(mode)];
++        if (!ok) ++failures;
++        const double t1 = run(d_y1, 16, n, mode, 0);
++        std::printf("   lean%d [%s] %.3f ms (%.0f GB/s) R8 %.3f |", mode, ok ? "PASS" : "FAIL", t1, gb / t1 * 1e3,
++                    run(d_y1, 8, n / 2, mode, 0));
++        if (sh.M <= Fitq1SplitKScratch::kAllocRows) {
++          for (const int gz : {1, 2, 3, 4, 5, 6, 8}) std::printf(" gz%d %.3f", gz, run(d_y1, 16, n / 2, mode, gz));
++        }
++        std::printf("\n");
++      }
+       std::fflush(stdout);
+     }
+   }
+diff --git a/src/kern/gpu_fitq1.cuh b/src/kern/gpu_fitq1.cuh
+index 021c125..4c567cb 100644
+--- a/src/kern/gpu_fitq1.cuh
++++ b/src/kern/gpu_fitq1.cuh
+@@ -231,7 +231,7 @@ void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
+ int run_fitq1_synthetic_kcheck(int dev);
+ 
+ // Lean 128x16 kernel controls (A/B) and stock-vs-lean parity + timing check on random packed streams.
+-void fitq1_set_lean(bool on, int gz);
++void fitq1_set_lean(int mode, int gz);
+ int run_fitq1_lean_bench(int dev);
+ 
+ }  // namespace vx::mistral5::fitq1
+-- 
+2.54.0.windows.1
+

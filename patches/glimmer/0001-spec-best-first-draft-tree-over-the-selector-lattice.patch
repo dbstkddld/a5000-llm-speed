@@ -1,0 +1,863 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbstkddld <204386382+dbstkddld@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:00:00 +0900
+Subject: [PATCH] spec: best-first draft tree over the selector lattice
+ (AXD_SPEC_LATTICE, off by default)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/spec/dflash_drafter.cu |  96 ++++++++++++++-
+ src/spec/dflash_drafter.h  |  13 +-
+ src/spec/lattice_tree.h    | 245 +++++++++++++++++++++++++++++++++++++
+ src/spec/speculative.cpp   | 196 ++++++++++++++++++++++++++---
+ 4 files changed, 527 insertions(+), 23 deletions(-)
+ create mode 100644 src/spec/lattice_tree.h
+
+diff --git a/src/spec/dflash_drafter.cu b/src/spec/dflash_drafter.cu
+index 685a349..be1c891 100644
+--- a/src/spec/dflash_drafter.cu
++++ b/src/spec/dflash_drafter.cu
+@@ -646,9 +646,11 @@ struct DFlashGraphKey {
+   uint8_t stochastic = 0;
+   uint8_t want_proposal = 0;
+   uint8_t want_logits = 0;
++  uint8_t want_lattice = 0;
+   bool operator==(const DFlashGraphKey& o) const {
+     return q_len == o.q_len && n_draft_head == o.n_draft_head &&
+-           stochastic == o.stochastic && want_proposal == o.want_proposal && want_logits == o.want_logits;
++           stochastic == o.stochastic && want_proposal == o.want_proposal && want_logits == o.want_logits &&
++           want_lattice == o.want_lattice;
+   }
+ };
+ 
+@@ -1002,6 +1004,67 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel(
+   }
+ }
+ 
++// One CTA per (pos, prev candidate): scores all `top_k` successors of that candidate for `DFlashLattice`.
++static __global__ void __launch_bounds__(256) k_dflash2_selector_lattice(
++    const float* __restrict__ cand_unary, const int32_t* __restrict__ cand_ids,
++    const float* __restrict__ row_mass, const float* __restrict__ sel_hidden,
++    const uint8_t* __restrict__ pred_cb, uint32_t pred_type, size_t pred_rb, bool pred_split_q8,
++    const uint8_t* __restrict__ succ_cb, uint32_t succ_type, size_t succ_rb, bool succ_split_q8,
++    int n_vocab, int n_draft, int rank, int top_k,
++    const DFlashStepMeta* __restrict__ meta_ptr, DFlashLattice* __restrict__ out) {
++  __shared__ float s_ph[512];
++  __shared__ float s_scores[DFlashLattice::kMaxTopK];
++  const int pos = static_cast<int>(blockIdx.y);
++  const int prev = static_cast<int>(blockIdx.x);
++  const int tid = static_cast<int>(threadIdx.x);
++  const int warp = tid >> 5;
++  const int lane = tid & 31;
++  if (pos == 0 && prev == 0 && tid == 0) {
++    out->n_pos = n_draft;
++    out->top_k = top_k;
++  }
++  if (prev == 0 && tid < top_k) {
++    const int32_t cid = cand_ids[static_cast<size_t>(pos) * top_k + tid];
++    out->ids[pos][tid] = (cid >= 0 && cid < n_vocab) ? cid : -1;
++  }
++  if (pos == 0 && prev > 0) return;
++  const int32_t raw_pred = (pos == 0) ? meta_ptr->root_token : cand_ids[static_cast<size_t>(pos - 1) * top_k + prev];
++  const int32_t pred = (raw_pred >= 0 && raw_pred < n_vocab) ? raw_pred : 0;
++  for (int r = tid; r < rank; r += 256) {
++    s_ph[r] = dequant_cb_elem(pred_cb, pred_type, pred_rb, pred_split_q8, pred, r) *
++              sel_hidden[static_cast<size_t>(pos) * rank + r];
++  }
++  __syncthreads();
++  for (int k = warp; k < top_k; k += 8) {
++    const int32_t raw_cid = cand_ids[static_cast<size_t>(pos) * top_k + k];
++    const int32_t cid = (raw_cid >= 0 && raw_cid < n_vocab) ? raw_cid : 0;
++    float acc = 0.0f;
++    for (int r = lane; r < rank; r += 32) {
++      acc = __fmaf_rn(s_ph[r], dequant_cb_elem(succ_cb, succ_type, succ_rb, succ_split_q8, cid, r), acc);
++    }
++    acc = kern::gpu::warp_reduce_sum(acc);
++    if (lane == 0) s_scores[k] = cand_unary[static_cast<size_t>(pos) * top_k + k] + acc;
++  }
++  __syncthreads();
++  if (tid != 0) return;
++  float best_s = -1e38f;
++  float max_u = -1e38f;
++  for (int k = 0; k < top_k; ++k) {
++    best_s = fmaxf(best_s, s_scores[k]);
++    max_u = fmaxf(max_u, cand_unary[static_cast<size_t>(pos) * top_k + k]);
++  }
++  float esum = 0.0f;
++  float eu = 0.0f;
++  for (int k = 0; k < top_k; ++k) {
++    esum += __expf(s_scores[k] - best_s);
++    eu += __expf(cand_unary[static_cast<size_t>(pos) * top_k + k] - max_u);
++  }
++  const float mass = isfinite(row_mass[pos]) ? fminf(1.0f, fmaxf(0.0f, row_mass[pos])) : 1.0f;
++  float p_best = (esum > 0.0f) ? (mass / esum) : 0.0f;
++  if (eu > 0.0f) p_best = fminf(p_best, fminf(mass, mass / eu * 1.35f));
++  for (int k = 0; k < top_k; ++k) out->cond[pos][prev][k] = p_best * __expf(s_scores[k] - best_s);
++}
++
+ struct alignas(16) DFlashBatchSelDesc {
+   int32_t draft_offset = 0;
+   int32_t n_draft = 0;
+@@ -1536,6 +1599,8 @@ struct DFlashDrafter::Impl {
+   float* d_sel_hidden = nullptr;    // [kMaxSpecWindow * selector_rank]
+   DFlashProposal* d_proposal = nullptr;
+   DFlashProposal* h_proposal_pin = nullptr;
++  DFlashLattice* d_lattice = nullptr;
++  DFlashLattice* h_lattice_pin = nullptr;
+   int32_t* h_cand_ids_pin = nullptr;    // [kMaxSpecWindow * kMaxSelTopK]
+   float* h_cand_probs_pin = nullptr;    // [kMaxSpecWindow * kMaxSelTopK]
+   int32_t* h_argmax_pin = nullptr;      // [max_draft_q]
+@@ -1802,6 +1867,11 @@ struct DFlashDrafter::Impl {
+       AXD_DF_CK(cudaMalloc(&d_sel_hidden, mw * spec.selector_rank * sizeof(float)));
+       AXD_DF_CK(cudaMalloc(&d_proposal, sizeof(DFlashProposal)));
+       AXD_DF_CK(cudaMallocHost(&h_proposal_pin, sizeof(DFlashProposal)));
++      if (spec.selector_top_k <= DFlashLattice::kMaxTopK && spec.block_size - 1 <= DFlashLattice::kMaxPos &&
++          spec.selector_rank <= 512) {
++        AXD_DF_CK(cudaMalloc(&d_lattice, sizeof(DFlashLattice)));
++        AXD_DF_CK(cudaMallocHost(&h_lattice_pin, sizeof(DFlashLattice)));
++      }
+       AXD_DF_CK(cudaMallocHost(&h_cand_ids_pin, ck_elems * sizeof(int32_t)));
+       AXD_DF_CK(cudaMallocHost(&h_cand_probs_pin, ck_elems * sizeof(float)));
+     }
+@@ -1871,6 +1941,7 @@ struct DFlashDrafter::Impl {
+     cf(d_mask_embd);
+     chf(h_root_embd_pin);
+     chf(h_proposal_pin);
++    chf(h_lattice_pin);
+     chf(h_cand_ids_pin);
+     chf(h_cand_probs_pin);
+     chf(h_argmax_pin);
+@@ -1888,7 +1959,7 @@ struct DFlashDrafter::Impl {
+     cf(d_row_idx);
+     cf(d_topk_s1_val); cf(d_topk_s1_idx); cf(d_topk_s1_lse);
+     cf(d_cand_unary); cf(d_cand_ids); cf(d_row_mass);
+-    cf(d_cand_probs); cf(d_sel_hidden); cf(d_proposal);
++    cf(d_cand_probs); cf(d_sel_hidden); cf(d_proposal); cf(d_lattice);
+     cf(d_xq); cf(d_x_rot_f16); cf(d_w_unpack_scratch);
+     cf(d_fitq1_i8); cf(d_fitq1_scale); cf(d_fitq1_sum); cf(d_fitq1_rot_tmp);
+     chf(h_batch_roots_pin); cf(d_batch_roots);
+@@ -2319,7 +2390,8 @@ void DFlashDrafter::propose_block(int32_t root_token,
+                                   int32_t* sparse_cand_ids_out,
+                                   float* sparse_cand_probs_out,
+                                   DFlashProposal* proposal_out,
+-                                  int max_draft_out) {
++                                  int max_draft_out,
++                                  DFlashLattice* lattice_out) {
+   if (verify_size <= 1) return;
+   const int q_len = std::min(verify_size, impl_->spec.block_size);
+   const int n_draft_body = q_len - 1;
+@@ -2372,6 +2444,8 @@ void DFlashDrafter::propose_block(int32_t root_token,
+   const bool stochastic = (temperature > 0.0f);
+   const bool want_prop = (proposal_out != nullptr);
+   const bool want_logits = (logits_out != nullptr);
++  const bool want_lattice = (lattice_out != nullptr) && impl_->d_lattice != nullptr;
++  if (lattice_out) lattice_out->n_pos = 0;
+   const auto head = impl_->target.shared_output_head();
+ 
+   const bool do_prof = impl_->profile_dflash && !impl_->profile_dflash_printed && impl_->calls == 2;
+@@ -2613,6 +2687,14 @@ void DFlashDrafter::propose_block(int32_t root_token,
+           stochastic ? impl_->d_cand_probs : nullptr,
+           want_prop ? impl_->d_proposal : nullptr,
+           impl_->d_step_meta);
++      if (want_lattice) {
++        const dim3 lat_grid(static_cast<unsigned>(top_k), static_cast<unsigned>(n_draft));
++        k_dflash2_selector_lattice<<<lat_grid, 256, 0, impl_->stream>>>(
++            impl_->d_cand_unary, impl_->d_cand_ids, impl_->d_row_mass, impl_->d_sel_hidden,
++            impl_->w_sel_pred.d_ptr, impl_->w_sel_pred.type, impl_->w_sel_pred.row_bytes, impl_->w_sel_pred.split_q8_256,
++            impl_->w_sel_succ.d_ptr, impl_->w_sel_succ.type, impl_->w_sel_succ.row_bytes, impl_->w_sel_succ.split_q8_256,
++            head.n_vocab, n_draft, s.selector_rank, top_k, impl_->d_step_meta, impl_->d_lattice);
++      }
+     } else {
+       kern::gpu::launch_logit_softcap_and_argmax(impl_->stream, impl_->d_logits, n_draft, head.n_vocab,
+                                                  s.final_logit_softcap, impl_->d_argmax,
+@@ -2625,7 +2707,8 @@ void DFlashDrafter::propose_block(int32_t root_token,
+   if (!impl_->cuda_graph_disabled && !do_prof) {
+     DFlashGraphKey key{q_len, n_draft, static_cast<uint8_t>(stochastic ? 1 : 0),
+                        static_cast<uint8_t>(want_prop ? 1 : 0),
+-                       static_cast<uint8_t>(want_logits ? 1 : 0)};
++                       static_cast<uint8_t>(want_logits ? 1 : 0),
++                       static_cast<uint8_t>(want_lattice ? 1 : 0)};
+     DFlashGraphEntry* entry = nullptr;
+     for (auto& g : impl_->propose_graphs) {
+       if (g.key == key) { entry = &g; break; }
+@@ -2682,6 +2765,10 @@ void DFlashDrafter::propose_block(int32_t root_token,
+       AXD_DF_CK(cudaMemcpyAsync(impl_->h_proposal_pin, impl_->d_proposal,
+                                 sizeof(DFlashProposal), cudaMemcpyDeviceToHost, impl_->stream));
+     }
++    if (want_lattice) {
++      AXD_DF_CK(cudaMemcpyAsync(impl_->h_lattice_pin, impl_->d_lattice,
++                                sizeof(DFlashLattice), cudaMemcpyDeviceToHost, impl_->stream));
++    }
+     if (sparse_cand_ids_out) {
+       AXD_DF_CK(cudaMemcpyAsync(impl_->h_cand_ids_pin, impl_->d_cand_ids,
+                                 static_cast<size_t>(n_draft * top_k) * sizeof(int32_t),
+@@ -2718,6 +2805,7 @@ void DFlashDrafter::propose_block(int32_t root_token,
+                   static_cast<size_t>(n_draft * top_k) * sizeof(float));
+     }
+   }
++  if (want_lattice) *lattice_out = *impl_->h_lattice_pin;
+   if (proposal_out) {
+     *proposal_out = *impl_->h_proposal_pin;
+     if (draft_tokens_out) {
+diff --git a/src/spec/dflash_drafter.h b/src/spec/dflash_drafter.h
+index f3683cd..1357e94 100644
+--- a/src/spec/dflash_drafter.h
++++ b/src/spec/dflash_drafter.h
+@@ -84,6 +84,16 @@ struct DFlashProposal {
+   float step2_rank_prob[kStep2TopK] = {};
+ };
+ 
++// Full pairwise DFlash-2 selector lattice: conditional draft probabilities for every (previous, next) candidate pair.
++struct DFlashLattice {
++  static constexpr int kMaxPos = 15;
++  static constexpr int kMaxTopK = 16;
++  int32_t n_pos = 0;
++  int32_t top_k = 0;
++  int32_t ids[kMaxPos][kMaxTopK] = {};
++  float cond[kMaxPos][kMaxTopK][kMaxTopK] = {};  // [pos][prev candidate][candidate]; pos 0 follows the root (prev = 0)
++};
++
+ struct BatchTapIngestItem {
+   int slot_id = 0;
+   int start_pos = 0;
+@@ -168,7 +178,8 @@ class DFlashDrafter {
+                      int32_t* sparse_cand_ids_out = nullptr,
+                      float* sparse_cand_probs_out = nullptr,
+                      DFlashProposal* proposal_out = nullptr,
+-                     int max_draft_out = 0);
++                     int max_draft_out = 0,
++                     DFlashLattice* lattice_out = nullptr);
+ 
+   // Multi-Slot Batched DFlash-2 proposal: runs all active slots in ONE batched 5-layer diffusion pass
+   // + Shared LM Head + parallel `<<<C, 512>>>` CandidateSelector!
+diff --git a/src/spec/lattice_tree.h b/src/spec/lattice_tree.h
+new file mode 100644
+index 0000000..4bb9ee4
+--- /dev/null
++++ b/src/spec/lattice_tree.h
+@@ -0,0 +1,245 @@
++#pragma once
++// Best-first draft tree over the full DFlash-2 selector lattice (`AXD_SPEC_LATTICE=1`).
++//
++// The DFlash-2 selector scores every candidate conditioned on the previous token, so one draft pass yields
++// `P(next = k | prev = i)` for all `16 x 16` candidate pairs at each position. Growing the verification tree greedily by
++// calibrated path probability gives the `M - 1` nodes with the highest expected number of accepted tokens.
++// Every node is a deterministic guess: at `T = 0` the target argmax and at `T > 0` the target sample decides, so the
++// output distribution never depends on the tree.
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <functional>
++#include <queue>
++#include <span>
++#include <vector>
++
++#include "engine/hybrid_engine.h"
++#include "spec/dflash_drafter.h"
++
++namespace axd::spec {
++
++// Most-recent n-gram lookup with hash chains, so a lookup costs the same at 300 or 300,000 tokens of history.
++class NgramIndex {
++ public:
++  static constexpr int kMinK = 4;
++  static constexpr int kMaxK = 12;
++
++  void reset(std::span<const int32_t> toks) {
++    toks_.assign(toks.begin(), toks.end());
++    head_.assign(size_t{1} << kHashBits, -1);
++    prev_.assign(toks_.size(), -1);
++    for (size_t e = kMinK; e <= toks_.size(); ++e) link(e);
++  }
++
++  void append(int32_t t) {
++    toks_.push_back(t);
++    prev_.push_back(-1);
++    if (toks_.size() >= static_cast<size_t>(kMinK)) link(toks_.size());
++  }
++
++  int size() const { return static_cast<int>(toks_.size()); }
++  int32_t at(int i) const { return toks_[static_cast<size_t>(i)]; }
++
++  // Longest (then most recent) earlier occurrence of the suffix `history + root`. Returns the index of the token that
++  // followed it, or -1. `out_k` is the matched length.
++  int find_continuation(int32_t root, int& out_k) const {
++    out_k = 0;
++    const int n = size();
++    if (n < kMinK) return -1;
++    auto tail = [&](int back) { return back == 0 ? root : toks_[static_cast<size_t>(n - back)]; };
++    uint32_t h = 0;
++    for (int b = kMinK - 1; b >= 0; --b) h = mix(h, tail(b));
++    int best = -1;
++    int probes = 0;
++    for (int last = head_[h >> (32 - kHashBits)]; last >= 0 && probes < 48; last = prev_[static_cast<size_t>(last)], ++probes) {
++      int k = 0;
++      while (k < kMaxK && k <= last && k <= n && toks_[static_cast<size_t>(last - k)] == tail(k)) ++k;
++      if (k >= kMinK && k > out_k && last + 1 < n) {
++        out_k = k;
++        best = last + 1;
++        if (k >= kMaxK) break;
++      }
++    }
++    return best;
++  }
++
++ private:
++  static constexpr int kHashBits = 18;
++  static uint32_t mix(uint32_t h, int32_t t) { return (h ^ static_cast<uint32_t>(t)) * 0x9E3779B1u + 0x7F4A7C15u; }
++
++  void link(size_t end) {
++    uint32_t h = 0;
++    for (size_t i = end - kMinK; i < end; ++i) h = mix(h, toks_[i]);
++    int32_t& head = head_[h >> (32 - kHashBits)];
++    prev_[end - 1] = head;
++    head = static_cast<int32_t>(end - 1);
++  }
++
++  std::vector<int32_t> toks_;
++  std::vector<int32_t> head_;
++  std::vector<int32_t> prev_;
++};
++
++// Online logistic calibration of draft probabilities: `logit(p) = a * logit(q) + b + b_class`.
++class DraftCalibrator {
++ public:
++  static constexpr int kDepth = 6;
++  static constexpr int kRank = 5;
++  static constexpr int kHistClass = kDepth * kRank;
++  static constexpr int kClasses = kHistClass + 3;
++
++  static int lattice_class(int depth, int rank) {
++    const int d = depth <= 2 ? depth : (depth <= 4 ? 3 : (depth <= 7 ? 4 : 5));
++    const int r = rank <= 1 ? rank : (rank <= 3 ? 2 : (rank <= 7 ? 3 : 4));
++    return d * kRank + r;
++  }
++  static int hist_class(int match_len) { return kHistClass + (match_len >= 10 ? 2 : (match_len >= 7 ? 1 : 0)); }
++
++  double apply(double q, int cls) const {
++    return sigmoid(a_ * logit(q) + b_ + bc_[static_cast<size_t>(cls)]);
++  }
++
++  // `y` is the realised hit (0/1) or, at `T > 0`, the exact target probability of the drafted token.
++  void observe(double q, int cls, double y) {
++    const double x = logit(q);
++    const double g = std::clamp(y, 0.0, 1.0) - apply(q, cls);
++    a_ = std::clamp(a_ + 0.002 * g * x, 0.4, 2.0);
++    b_ = std::clamp(b_ + 0.004 * g, -2.0, 2.0);
++    double& bc = bc_[static_cast<size_t>(cls)];
++    bc = std::clamp(bc + 0.03 * g - 0.0002 * bc, -2.5, 2.5);
++  }
++
++  double slope() const { return a_; }
++  double bias() const { return b_; }
++
++ private:
++  static double logit(double q) {
++    const double c = std::clamp(q, 1e-4, 0.9995);
++    return std::log(c / (1.0 - c));
++  }
++  static double sigmoid(double z) { return 1.0 / (1.0 + std::exp(-z)); }
++
++  double a_ = 1.0;
++  double b_ = 0.0;
++  std::array<double, kClasses> bc_{};
++};
++
++struct LatticeNodeInfo {
++  float q = 0.0f;  // Uncalibrated conditional draft probability
++  int cls = 0;
++};
++
++struct LatticeTree {
++  engine::TreeWindow tree;
++  std::vector<LatticeNodeInfo> info;  // Parallel to `tree.tokens` (`info[0]` unused)
++  double expected_tau = 1.0;
++};
++
++inline LatticeTree build_lattice_tree(const DFlashLattice& lat, int32_t root_tok, int win_budget,
++                                      const DraftCalibrator& cal, const NgramIndex* hist,
++                                      const std::function<bool(int32_t)>& is_stop_tok,
++                                      const std::function<double(int)>& round_cost_ms,
++                                      int force_rows = 0) {
++  struct Cand {
++    double path_p;
++    int parent;
++    int32_t tok;
++    int lat_k;     // Candidate index at this depth, or -1 when only the history proposes it
++    int hist_pos;  // History index of this token, or -1
++    float q;
++    int cls;
++    bool operator<(const Cand& o) const { return path_p < o.path_p; }
++  };
++  std::priority_queue<Cand> heap;
++  LatticeTree out;
++  const int max_nodes = std::max(1, win_budget);
++  out.tree.tokens.reserve(static_cast<size_t>(max_nodes));
++  out.tree.parent.reserve(static_cast<size_t>(max_nodes));
++  out.info.reserve(static_cast<size_t>(max_nodes));
++
++  int match_len = 0;
++  const int hist_root = hist ? hist->find_continuation(root_tok, match_len) : -1;
++
++  auto expand = [&](int nid, int depth, double path_p, int lat_k, int hist_next) {
++    const bool hist_ok = hist && hist_next >= 0 && hist_next < hist->size();
++    int32_t htok = hist_ok ? hist->at(hist_next) : -1;
++    if (htok >= 0 && is_stop_tok(htok)) htok = -1;
++    if (depth < lat.n_pos && lat_k >= 0) {
++      const float* row = lat.cond[depth][lat_k];
++      for (int k = 0; k < lat.top_k; ++k) {
++        const int32_t t = lat.ids[depth][k];
++        if (t < 0 || row[k] <= 1e-5f || is_stop_tok(t)) continue;
++        int rank = 0;
++        for (int j = 0; j < lat.top_k; ++j) rank += (row[j] > row[k]) ? 1 : 0;
++        float q = row[k];
++        int cls = DraftCalibrator::lattice_class(depth, rank);
++        double p = cal.apply(q, cls);
++        int hp = -1;
++        if (t == htok) {
++          const int hc = DraftCalibrator::hist_class(match_len);
++          const double ph = cal.apply(0.6, hc);
++          if (ph > p) { p = ph; q = 0.6f; cls = hc; }
++          hp = hist_next;
++          htok = -1;
++        }
++        heap.push(Cand{path_p * p, nid, t, k, hp, q, cls});
++      }
++    }
++    if (htok >= 0) {
++      const int hc = DraftCalibrator::hist_class(match_len);
++      // The drafter does not list this token at all: halve the odds the history match alone would give it.
++      const float q = (depth < lat.n_pos && lat_k >= 0) ? 0.35f : 0.6f;
++      heap.push(Cand{path_p * cal.apply(q, hc), nid, htok, -1, hist_next, q, hc});
++    }
++  };
++
++  std::vector<int> depth_of;
++  std::vector<double> cum;
++  out.tree.tokens.push_back(root_tok);
++  out.tree.parent.push_back(-1);
++  out.info.push_back({});
++  depth_of.push_back(0);
++  cum.push_back(1.0);
++  expand(0, 0, 1.0, 0, hist_root);
++  while (static_cast<int>(out.tree.tokens.size()) < max_nodes && !heap.empty()) {
++    const Cand c = heap.top();
++    heap.pop();
++    bool dup = false;
++    for (size_t i = static_cast<size_t>(c.parent) + 1; i < out.tree.tokens.size(); ++i) {
++      if (out.tree.parent[i] == c.parent && out.tree.tokens[i] == c.tok) { dup = true; break; }
++    }
++    if (dup) continue;
++    const int nid = static_cast<int>(out.tree.tokens.size());
++    out.tree.tokens.push_back(c.tok);
++    out.tree.parent.push_back(c.parent);
++    out.info.push_back({c.q, c.cls});
++    depth_of.push_back(depth_of[static_cast<size_t>(c.parent)] + 1);
++    cum.push_back(cum.back() + c.path_p);
++    expand(nid, depth_of.back(), c.path_p, c.lat_k, c.hist_pos >= 0 ? c.hist_pos + 1 : -1);
++  }
++
++  const int have = static_cast<int>(out.tree.tokens.size());
++  int best_n = have;
++  double best_score = -1.0;
++  for (int raw_b : {4, 8, 16, 24, 32}) {
++    const int b = std::min(raw_b, have);
++    if (b < 2) break;
++    const double score = cum[static_cast<size_t>(b - 1)] / round_cost_ms(b);
++    if (score > best_score) {
++      best_score = score;
++      best_n = b;
++    }
++    if (b == have) break;
++  }
++  if (force_rows >= 2) best_n = std::min(force_rows, have);
++  // Best-first insertion keeps parents before children, so any prefix is a valid tree.
++  out.tree.tokens.resize(static_cast<size_t>(best_n));
++  out.tree.parent.resize(static_cast<size_t>(best_n));
++  out.info.resize(static_cast<size_t>(best_n));
++  out.expected_tau = cum[static_cast<size_t>(best_n - 1)];
++  return out;
++}
++
++}  // namespace axd::spec
+diff --git a/src/spec/speculative.cpp b/src/spec/speculative.cpp
+index 10fd7e1..e4447eb 100644
+--- a/src/spec/speculative.cpp
++++ b/src/spec/speculative.cpp
+@@ -1,4 +1,5 @@
+ #include "spec/speculative.h"
++#include "spec/lattice_tree.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -321,6 +322,34 @@ struct TargetBucketEwma {
+   std::array<double, kNB> prior_ms = {30.0, 30.0, 30.0, 41.0, 46.0, 52.0};
+   std::array<double, kNB> cur_ms = {30.0, 30.0, 30.0, 41.0, 46.0, 52.0};
+   std::array<uint32_t, kNB> count = {0, 0, 0, 0, 0, 0};
++  std::array<uint8_t, 33> warmup = {};
++  uint32_t probe_tick = 0;
++
++  // Window size to try on purpose this round (0 = none), so buckets the optimizer currently avoids keep a measured cost:
++  // every third round until each bucket has three samples, then every 48th round in turn.
++  int probe_rows(int win_budget) {
++    constexpr std::array<int, 4> kProbe = {8, 16, 24, 32};
++    ++probe_tick;
++    if (probe_tick % 3 == 0) {
++      for (int r : kProbe) {
++        if (r <= win_budget && count[static_cast<size_t>(bucket_idx(r))] < 3) return r;
++      }
++    }
++    if (probe_tick % 48 == 0) {
++      const int r = kProbe[(probe_tick / 48) % kProbe.size()];
++      if (r <= win_budget) return r;
++    }
++    return 0;
++  }
++
++  // The first two rounds of every window size run without a CUDA graph and then record one, so their times would make a
++  // rarely used bucket look far slower than it is. Returns true while `rows` is still warming up.
++  bool skip_warmup(int rows) {
++    uint8_t& w = warmup[static_cast<size_t>(std::clamp(rows, 0, 32))];
++    if (w >= 2) return false;
++    ++w;
++    return true;
++  }
+ 
+   static int bucket_idx(int rows) {
+     if (rows <= 2) return 0;
+@@ -396,6 +425,17 @@ void save_target_bucket_ewma(const void* key, const TargetBucketEwma& ewma) {
+   reg.table[key] = ewma;
+ }
+ 
++// Draft calibration survives across requests (one state for greedy, one for sampling per target engine).
++struct DraftCalibratorRegistry {
++  std::mutex mu;
++  std::unordered_map<const void*, std::array<DraftCalibrator, 2>> table;
++};
++
++DraftCalibratorRegistry& draft_calibrator_registry() {
++  static DraftCalibratorRegistry reg;
++  return reg;
++}
++
+ bool subtract_sparse_q_and_normalize(std::vector<float>& p_rem,
+                                      const int32_t* sparse_ids_row,
+                                      const float* sparse_probs_row,
+@@ -484,7 +524,8 @@ void verify_specinfer_tree_sample_gpu(engine::HybridDenseEngine& target,
+                                       std::vector<float>& single_row_logits,
+                                       std::vector<float>& p_fallback,
+                                       std::vector<int32_t>& accepted_nodes,
+-                                      int32_t& bonus_tok) {
++                                      int32_t& bonus_tok,
++                                      float* edge_prob_out = nullptr) {
+   accepted_nodes.clear();
+   accepted_nodes.push_back(0);
+   bonus_tok = -1;
+@@ -512,6 +553,9 @@ void verify_specinfer_tree_sample_gpu(engine::HybridDenseEngine& target,
+   engine::GpuRowProbStats stats{};
+   target.query_gpu_tree_probs(M, temperature, min_p, q, stats,
+                               use_mask ? mask_ptrs.data() : nullptr, mask_words);
++  if (edge_prob_out) {
++    for (int c = 1; c < M; ++c) edge_prob_out[c] = stats.edge_prob[c - 1];
++  }
+ 
+   std::uniform_real_distribution<double> u01(0.0, 1.0);
+   int cur_node = 0;
+@@ -1115,6 +1159,23 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+                                  (has_grammar && !use_gpu_grammar_greedy && !use_gpu_spec_sample) ||
+                                  use_logit_mods);
+   const bool need_prefill_host_logits = need_host_logits || use_gpu_grammar_greedy;
++  // Point-mass drafting at `T > 0` (`AXD_SPEC_POINTMASS=1`): DFlash-2 drafts greedily and every tree node is a
++  // deterministic guess, so the target-sampled token only has to match one of the siblings (acceptance `sum p(child)`).
++  // Lossless: the tree never depends on this round's random draws, and `verify_specinfer_tree_sample_gpu` accepts each
++  // child with its exact conditional probability before sampling the exact residual.
++  static const bool pointmass_env = [] {
++    const char* e = getenv_axd_or_vxd("AXD_SPEC_POINTMASS", "VXD_SPEC_POINTMASS");
++    return e && std::atoi(e) != 0;
++  }();
++  // `AXD_SPEC_LATTICE=1`: point-mass drafting with a best-first tree over the whole selector lattice (`lattice_tree.h`).
++  static const bool lattice_env = [] {
++    const char* e = getenv_axd_or_vxd("AXD_SPEC_LATTICE", "VXD_SPEC_LATTICE");
++    return e && std::atoi(e) != 0;
++  }();
++  const bool pointmass = (pointmass_env || lattice_env) && use_gpu_spec_sample && dflash2_sparse && !has_grammar;
++  const bool det_draft = greedy || pointmass;
++  const bool use_lattice = lattice_env && det_draft && dflash2_sparse && !has_grammar && !use_logit_mods &&
++                           !(greedy && (cfg.relax_r > 0.0f || cfg.relax_r_prose > 0.0f));
+   const int M_cap = std::clamp(cfg.window_size, 1, engine::kMaxSpecWindow);
+   std::mt19937_64 rng(cfg.seed);
+   std::unordered_map<int32_t, int> gen_counts;
+@@ -1168,7 +1229,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+   }();
+   const int recycling_mode = env_token_recycling_mode();
+   std::unique_ptr<TokenRecyclingCache> recycling;
+-  if (recycling_mode > 0 && greedy && !has_grammar) {
++  if (recycling_mode > 0 && det_draft && !has_grammar) {
+     recycling = std::make_unique<TokenRecyclingCache>();
+     recycling->ingest_prompt(prompt.data(), prompt.size());
+   }
+@@ -1275,6 +1336,17 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+ 
+   SuffixTreeDrafter suffix_drafter;
+   suffix_drafter.reset(prompt);
++  NgramIndex ngrams;
++  DraftCalibrator draft_cal;
++  DFlashLattice lattice;
++  LatticeTree lat_tree;
++  std::array<float, engine::kMaxSpecWindow> edge_probs{};
++  if (use_lattice) {
++    ngrams.reset(prompt);
++    auto& reg = draft_calibrator_registry();
++    std::lock_guard<std::mutex> lk(reg.mu);
++    draft_cal = reg.table[&target][greedy ? 0 : 1];
++  }
+ 
+   res.tokens.push_back(cur_tok);
+   record_generated_tok(cur_tok);
+@@ -1323,6 +1395,10 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+   double ema_true_hit0 = 0.78;
+   int cal_obs = 0;
+   int prose_rounds_seen = 0;
++  double lat_expected_sum = 0.0;
++  double lat_actual_sum = 0.0;
++  int lat_rounds = 0;
++  std::array<int, TargetBucketEwma::kNB> lat_m_hist{};
+ 
+   // Diagnostic Top-16 rank & tree utilization counters (`VXD_SPEC_TRACE=1`)
+   struct SpecDiagStats {
+@@ -1359,11 +1435,31 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+     int primary_chain_len = 0;
+     int dflash2_early_reject_leaf = -1;
+     int dflash2_early_reject_step = -1;
++    bool lattice_round = false;
+ 
+     if (win_budget > 1 && (dflash_drafter != nullptr || companion_drafter != nullptr || M_cap > 1)) {
+       if (dflash_drafter && dflash2_sparse) {
+         // 1) VoltaXceed Pre-DFlash2 CPU Suffix Bypass (~5 us, intra-request only, 100% lossless!):
+-        if (pre_suffix_on && !has_grammar && win_budget >= 5) {
++        if (use_lattice && pre_suffix_on && win_budget >= 5) {
++          int km = 0;
++          const int h0 = ngrams.find_continuation(cur_tok, km);
++          const int want_len = std::min(win_budget, 16) - 1;
++          if (h0 >= 0 && km >= 8 && h0 + want_len <= ngrams.size()) {
++            tree.tokens.push_back(cur_tok);
++            tree.parent.push_back(-1);
++            for (int i = 0; i < want_len && !is_stop_tok(ngrams.at(h0 + i)); ++i) {
++              tree.parent.push_back(static_cast<int32_t>(tree.tokens.size()) - 1);
++              tree.tokens.push_back(ngrams.at(h0 + i));
++            }
++            if (static_cast<int>(tree.tokens.size()) < std::min(win_budget, 13)) {
++              tree.tokens.clear();
++              tree.parent.clear();
++            } else {
++              primary_chain_len = static_cast<int>(tree.tokens.size()) - 1;
++              res.suffix_bypasses += 1;
++            }
++          }
++        } else if (pre_suffix_on && !has_grammar && win_budget >= 5) {
+           tree = try_pre_suffix_bypass(suffix_drafter.history(), cur_tok, win_budget - 1, greedy, is_stop_tok);
+           if (tree.tokens.size() > 1) {
+             primary_chain_len = static_cast<int>(tree.tokens.size()) - 1;
+@@ -1371,7 +1467,25 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+           }
+         }
+ 
+-        if (tree.tokens.size() <= 1) {
++        if (tree.tokens.size() <= 1 && use_lattice) {
++          const int df_run_sz = dflash_drafter->block_size();
++          const bool short_head = prose_now && (prose_rounds_seen >= 2) && (recent_tau_ema < 4.5);
++          dflash_drafter->propose_block(cur_tok, df_run_sz, df_toks.data(), /*logits_out=*/nullptr,
++                                        /*temperature=*/0.0f, /*rng_seed=*/0ULL,
++                                        spec_trace ? df_sparse_ids.data() : nullptr, nullptr, &df_prop,
++                                        short_head ? std::min(8, df_run_sz - 1) : 0, &lattice);
++          dflash_ran_this_round = true;
++          dflash_ingest_pending = false;
++          const double draft_ms = std::max(0.5, dflash_drafter->last_propose_ms());
++          lat_tree = build_lattice_tree(lattice, cur_tok, win_budget, draft_cal, &ngrams, is_stop_tok,
++                                        [&](int rows) { return bucket_ewma.estimate_ms(rows) + draft_ms + 0.8; },
++                                        bucket_ewma.probe_rows(win_budget));
++          tree = lat_tree.tree;
++          primary_chain_len = static_cast<int>(tree.tokens.size()) - 1;
++          lattice_round = true;
++        }
++
++        if (tree.tokens.size() <= 1 && !lattice_round) {
+           tree.tokens.clear();
+           tree.parent.clear();
+           // Always run DFlash-2's 5 bidirectional layers at native `q_len = 16` (100% training parity!).
+@@ -1384,17 +1498,17 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+           target.prefetch_layer0_dma();
+           dflash_drafter->propose_block(cur_tok, df_run_sz, df_toks.data(),
+                                         /*logits_out=*/nullptr,
+-                                        cfg.temperature,
+-                                        (!greedy) ? rng() : 0ULL,
+-                                        (!greedy || has_grammar || spec_trace) ? df_sparse_ids.data() : nullptr,
+-                                        (!greedy) ? df_sparse_probs.data() : nullptr,
++                                        det_draft ? 0.0f : cfg.temperature,
++                                        (!det_draft) ? rng() : 0ULL,
++                                        (!det_draft || has_grammar || spec_trace) ? df_sparse_ids.data() : nullptr,
++                                        (!det_draft) ? df_sparse_probs.data() : nullptr,
+                                         &df_prop,
+                                         df_head_cap);
+           dflash_ran_this_round = true;
+           dflash_ingest_pending = false;
+ 
+           // VoltaXceed PLD + DFlash2 tail stabilizer (100% lossless, preserves DFlash2 token as alt_tok!)
+-          if (greedy && !has_grammar && dflash_suffix_on && df_prop.n_draft >= 6 &&
++          if (det_draft && !has_grammar && dflash_suffix_on && df_prop.n_draft >= 6 &&
+               suffix_drafter.history().size() >= 10) {
+             (void)stabilize_pld_tail(suffix_drafter.history().data(),
+                                      static_cast<int>(suffix_drafter.history().size()),
+@@ -1422,7 +1536,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+ 
+           int grammar_blocked_step = -1;
+           bool chain_ends_with_stop = false;
+-          bool on_stoch_chain = !greedy;
++          bool on_stoch_chain = !det_draft;
+ 
+           for (int step = 0; step < K_cap; ) {
+             const bool have_df = (step < df_prop.n_draft);
+@@ -1531,7 +1645,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+             const double gamma = (eff_relax_r > 0.0f)
+                                      ? (prose_now ? 0.78 : 0.72)
+                                      : (prose_now ? 1.25 : 1.12);
+-            const double branch_scale = greedy ? 1.0 : 0.35;
++            const double branch_scale = det_draft ? 1.0 : 0.35;
+             constexpr double kMinBranchEv = 0.002;
+ 
+             // Dual-regime live overconfidence calibration (100% lossless!):
+@@ -1544,7 +1658,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+             double cal_exp = 1.0;
+             double root_br_boost = 1.0;
+             double step1_br_boost = 1.0;
+-            if (greedy && eff_relax_r <= 0.0f && cal_obs >= 2 && (ema_pred_p0 - ema_true_hit0) >= 0.08) {
++            if (det_draft && eff_relax_r <= 0.0f && cal_obs >= 2 && (ema_pred_p0 - ema_true_hit0) >= 0.08) {
+               if (ema_pred_p0 >= 0.72) {
+                 const double raw_ratio = ema_true_hit0 / std::max(0.25, ema_pred_p0);
+                 cal_alpha = std::clamp(raw_ratio, 0.76, 1.0);
+@@ -1762,7 +1876,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+             for (size_t fi = 0; fi < fams.size(); ++fi) {
+               if (fams[fi].parent_step < best_L) total_branch_nodes += best_take[fi];
+             }
+-            if (greedy && !has_grammar && dflash_suffix_on && best_L >= 3) {
++            if (det_draft && !has_grammar && dflash_suffix_on && best_L >= 3) {
+               const int max_sfx_cap = std::max(best_L, (win_budget - 1) - total_branch_nodes);
+               if (static_cast<int>(final_chain.size()) < max_sfx_cap) {
+                 apply_suffix_extend(suffix_drafter.history().data(),
+@@ -1804,7 +1918,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+ 
+             // Free-Slot Hardware-Tile Filling (`0.00 ms` extra GEMM inside current `m8` or `m16` Volta HMMA pass!):
+             // First fill any unused slots from Token Recycling, then from unselected DFlash-2 candidates / primary chain tail.
+-            if (recycling && greedy && !has_grammar && tree.tokens.size() >= 2) {
++            if (recycling && det_draft && !has_grammar && tree.tokens.size() >= 2) {
+               const int cur_m = static_cast<int>(tree.tokens.size());
+               const int hw_tile_cap = std::min(win_budget, (cur_m <= 8) ? 8 : ((cur_m <= 16) ? 16 : 32));
+               auto has_child = [&](int p_nid, int32_t tk) -> bool {
+@@ -2121,6 +2235,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+         recycling->record_transition(prev_root_tok, cur_tok, nxt, -1, true, false);
+       }
+       suffix_drafter.append(cur_tok);
++      if (use_lattice) ngrams.append(cur_tok);
+       prev_root_tok = cur_tok;
+       cur_tok = nxt;
+       res.tokens.push_back(cur_tok);
+@@ -2154,7 +2269,9 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+                          want_top20 ? node_top20.data() : nullptr,
+                          keep_dev_logits);
+     const auto tv1 = std::chrono::steady_clock::now();
+-    bucket_ewma.observe(M, std::chrono::duration<double, std::milli>(tv1 - tv0).count());
++    if (!use_lattice || !bucket_ewma.skip_warmup(M)) {
++      bucket_ewma.observe(M, std::chrono::duration<double, std::milli>(tv1 - tv0).count());
++    }
+ 
+     if (use_logit_mods) {
+       std::vector<int32_t> path_toks;
+@@ -2286,7 +2403,8 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+             single_row_logits,
+             p_buf,
+             accepted_nodes,
+-            bonus_tok);
++            bonus_tok,
++            lattice_round ? edge_probs.data() : nullptr);
+       } else {
+         verify_specinfer_tree_sample(
+             tree,
+@@ -2311,6 +2429,27 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+       }
+     }
+ 
++    if (lattice_round) {
++      // Learn from every child of every visited node: realised hits at `T = 0`, exact target probabilities at `T > 0`.
++      for (size_t i = 0; i < accepted_nodes.size(); ++i) {
++        const int nid = accepted_nodes[i];
++        const int32_t next_tok = (i + 1 < accepted_nodes.size())
++                                     ? tree.tokens[static_cast<size_t>(accepted_nodes[i + 1])]
++                                     : bonus_tok;
++        for (int c = nid + 1; c < M; ++c) {
++          if (tree.parent[static_cast<size_t>(c)] != nid) continue;
++          const auto& ni = lat_tree.info[static_cast<size_t>(c)];
++          const double y = greedy ? ((tree.tokens[static_cast<size_t>(c)] == next_tok) ? 1.0 : 0.0)
++                                  : static_cast<double>(edge_probs[static_cast<size_t>(c)]);
++          draft_cal.observe(ni.q, ni.cls, y);
++        }
++      }
++      lat_expected_sum += lat_tree.expected_tau;
++      lat_actual_sum += static_cast<double>(accepted_nodes.size());
++      ++lat_rounds;
++      ++lat_m_hist[static_cast<size_t>(TargetBucketEwma::bucket_idx(M))];
++    }
++
+     // Harvest ALL M verified tree transitions (including rejected branches!) into TokenRecyclingCache!
+     if (recycling) {
+       uint8_t acc_flags[engine::kMaxSpecWindow] = {};
+@@ -2346,6 +2485,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+     for (size_t i = 0; i < accepted_nodes.size(); ++i) {
+       const int32_t t_acc = tree.tokens[static_cast<size_t>(accepted_nodes[i])];
+       suffix_drafter.append(t_acc);
++      if (use_lattice) ngrams.append(t_acc);
+       prev_root_tok = t_acc;
+     }
+ 
+@@ -2428,9 +2568,13 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+                    tree.tokens[0], node_argmax[0], (M > 1) ? tree.tokens[1] : -1);
+     }
+     recent_tau_ema = 0.65 * recent_tau_ema + 0.35 * static_cast<double>(accepted_nodes.size());
+-    if (dflash_ran_this_round && dflash2_sparse && greedy && M >= 2) {
++    if (dflash_ran_this_round && dflash2_sparse && det_draft && M >= 2) {
+       const double obs_p0 = clamp_prob_d(df_prop.probs[0]);
+-      const double obs_hit0 = (node_argmax[0] == df_prop.toks[0]) ? 1.0 : 0.0;
++      const int32_t first_tok = greedy ? node_argmax[0]
++                                       : ((accepted_nodes.size() >= 2)
++                                              ? tree.tokens[static_cast<size_t>(accepted_nodes[1])]
++                                              : bonus_tok);
++      const double obs_hit0 = (first_tok == df_prop.toks[0]) ? 1.0 : 0.0;
+       const double a = (cal_obs < 4) ? 0.35 : 0.18;
+       ema_pred_p0 = (1.0 - a) * ema_pred_p0 + a * obs_p0;
+       ema_true_hit0 = (1.0 - a) * ema_true_hit0 + a * obs_hit0;
+@@ -2493,6 +2637,22 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
+                  diag.s1_total, diag.s1_hist[0], diag.s1_hist[1], diag.s1_hist[2], diag.s1_hist[3], diag.s1_hist[4],
+                  diag.m_le4, diag.m_5_7, diag.m_8, diag.m_9_15, diag.m_16, diag.cap_hits, diag.branch_hits);
+   }
++  if (use_lattice) {
++    auto& reg = draft_calibrator_registry();
++    std::lock_guard<std::mutex> lk(reg.mu);
++    reg.table[&target][greedy ? 0 : 1] = draft_cal;
++  }
++  if (spec_trace && lat_rounds > 0) {
++    std::fprintf(stderr,
++                 "[LATTICE rounds=%d tau=%.2f expected=%.2f bypass=%llu | M<=2:%d <=4:%d <=8:%d <=16:%d <=24:%d <=32:%d | "
++                 "ms 4:%.1f 8:%.1f 16:%.1f 24:%.1f 32:%.1f draft:%.1f | cal a=%.2f b=%.2f]\n",
++                 lat_rounds, lat_actual_sum / lat_rounds, lat_expected_sum / lat_rounds,
++                 static_cast<unsigned long long>(res.suffix_bypasses),
++                 lat_m_hist[0], lat_m_hist[1], lat_m_hist[2], lat_m_hist[3], lat_m_hist[4], lat_m_hist[5],
++                 bucket_ewma.estimate_ms(4), bucket_ewma.estimate_ms(8), bucket_ewma.estimate_ms(16),
++                 bucket_ewma.estimate_ms(24), bucket_ewma.estimate_ms(32),
++                 dflash_drafter ? dflash_drafter->last_propose_ms() : 0.0, draft_cal.slope(), draft_cal.bias());
++  }
+   save_target_bucket_ewma(&target, bucket_ewma);
+   const auto tg1 = std::chrono::steady_clock::now();
+   res.gen_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
+-- 
+2.54.0.windows.1
+

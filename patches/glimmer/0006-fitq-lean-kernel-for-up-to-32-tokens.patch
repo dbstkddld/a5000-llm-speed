@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dbstkddld <204386382+dbstkddld@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:00:00 +0900
+Subject: [PATCH] fitq: lean kernel for up to 32 tokens
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kern/gpu_fitq1.cu | 63 ++++++++++++++++++++++++++++---------------
+ 1 file changed, 41 insertions(+), 22 deletions(-)
+
+diff --git a/src/kern/gpu_fitq1.cu b/src/kern/gpu_fitq1.cu
+index 69f2028..82e11a2 100644
+--- a/src/kern/gpu_fitq1.cu
++++ b/src/kern/gpu_fitq1.cu
+@@ -4643,7 +4643,8 @@ struct Fitq1PairPlan {
+ 
+ // `NS` = weight stages in shared memory. 2: one stage in flight. 4: three smaller stages in flight, which hides more GDDR6
+ // latency per CTA. `MINB` = CTAs per SM (5 needs <= 48 registers). `PAIR` = `Fitq1PairPlan` decode with permuted `x_i8`.
+-template <int CODE, bool SPLIT_Z = false, int NS = 2, int MINB = 4, bool PAIR = false>
++// `NTILES` = 2: up to 16 tokens, 4: up to 32 tokens (the decoded weights are shared by both halves).
++template <int CODE, bool SPLIT_Z = false, int NS = 2, int MINB = 4, bool PAIR = false, int NTILES = 2>
+ __global__ void __launch_bounds__(256, MINB) m5_fitq1_packed_imma_128x16_lean_kernel(
+     const uint32_t* __restrict__ streams, const uint16_t* __restrict__ s_row,
+     const uint32_t* __restrict__ out_signs, float unit, int rot_out,
+@@ -4654,8 +4655,8 @@ __global__ void __launch_bounds__(256, MINB) m5_fitq1_packed_imma_128x16_lean_ke
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+   using T = CodeTraits<CODE>;
+   static_assert(T::is_split && T::W_c == 16 && T::L == 32 && !T::is_q2, "lean kernel: t4 / t5 / t6 only");
+-  constexpr int NTILES = 2;
+-  constexpr int kMaxR = 16;
++  static_assert(NTILES == 2 || (NTILES == 4 && PAIR));
++  constexpr int kMaxR = NTILES * 8;
+   static_assert(NS == 2 || NS == 4);
+   constexpr int kWTiles = (NS == 2 && T::W <= 40) ? 4 : 2;
+   constexpr int kSubSteps = 8 / kWTiles;
+@@ -4713,7 +4714,7 @@ __global__ void __launch_bounds__(256, MINB) m5_fitq1_packed_imma_128x16_lean_ke
+     const char* w_src = reinterpret_cast<const char*>(
+         streams + (static_cast<int64_t>(tr) * tc_n + static_cast<int64_t>(i0) * 8) * T::W) + lane * 16;
+ 
+-    const bool b_loader = (tid < 128);
++    const bool b_loader = (tid < kMaxR * 8);
+     const int br = tid >> 3;
+     const int bk16 = tid & 7;
+     const int b_bytes = (b_loader && br < R) ? 16 : 0;
+@@ -4774,6 +4775,13 @@ __global__ void __launch_bounds__(256, MINB) m5_fitq1_packed_imma_128x16_lean_ke
+                                       a0, a1, a2, a3, static_cast<int32_t>(x0), static_cast<int32_t>(x1));
+       vx::gpu::mma_m16n8k32_s32_u8_s8(id[1][0], id[1][1], id[1][2], id[1][3],
+                                       a0, a1, a2, a3, static_cast<int32_t>(x2), static_cast<int32_t>(x3));
++      if constexpr (NTILES == 4) {
++        fitq1_ldsm_x4_imm<BOFF + 16 * kBPitch>(x0, x1, x2, x3, b_rd0);
++        vx::gpu::mma_m16n8k32_s32_u8_s8(id[2][0], id[2][1], id[2][2], id[2][3],
++                                        a0, a1, a2, a3, static_cast<int32_t>(x0), static_cast<int32_t>(x1));
++        vx::gpu::mma_m16n8k32_s32_u8_s8(id[3][0], id[3][1], id[3][2], id[3][3],
++                                        a0, a1, a2, a3, static_cast<int32_t>(x2), static_cast<int32_t>(x3));
++      }
+     };
+     auto sub_step = [&]<int S, int P, bool LAST>() {   // P = parity of the 128-col step inside one 256-col trip
+       constexpr bool kHasW = !(LAST && S == kSubSteps - 1);
+@@ -6820,7 +6828,8 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
+   const bool use_imma_128x128 = can_fuse_128 && (R >= 96) && (m_blks128 * ((R + 127) >> 7) >= sms * 2);
+   const bool use_imma_128x64 = can_fuse_128 && !use_imma_128x128 && (R >= 33);
+   const bool use_imma_128x16 = can_fuse_128 && (R <= 32) && (m_blks128 >= 16);
+-  const bool use_lean = use_imma_128x16 && fitq1_lean_env().mode > 0 && (R >= 5) && (R <= 16) && ((K & 127) == 0) &&
++  const bool use_lean = use_imma_128x16 && fitq1_lean_env().mode > 0 && (R >= 5) &&
++                        (R <= (fitq1_lean_env().mode >= 4 ? 32 : 16)) && ((K & 127) == 0) &&
+                         (code >= kCodeT4) && (code <= kCodeT6);
+   const bool use_imma_ks = use_imma && !use_imma_128x128 && !use_imma_128x64 && !use_imma_128x16 &&
+                            (R <= 32) && ((M & 15) == 0);
+@@ -6898,29 +6907,38 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
+           streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs);
+     } else if (use_lean) {
+       if constexpr (C >= kCodeT4 && C <= kCodeT6) {
+-        auto launch_lean = [&]<int NS, int MINB, bool PAIR>() {
++        auto launch_lean = [&]<int NS, int MINB, bool PAIR, int NT>() {
+           constexpr int kCarve = (MINB == 5) ? 90 : 65;
+           static std::array<uint8_t, 16> cv{};
+           static std::array<uint8_t, 16> cv_z{};
+-          fitq1_ensure_carveout(m5_fitq1_packed_imma_128x16_lean_kernel<C, false, NS, MINB, PAIR>, kCarve, cv, s);
+-          fitq1_ensure_carveout(m5_fitq1_packed_imma_128x16_lean_kernel<C, true, NS, MINB, PAIR>, kCarve, cv_z, s);
++          fitq1_ensure_carveout(m5_fitq1_packed_imma_128x16_lean_kernel<C, false, NS, MINB, PAIR, NT>, kCarve, cv, s);
++          fitq1_ensure_carveout(m5_fitq1_packed_imma_128x16_lean_kernel<C, true, NS, MINB, PAIR, NT>, kCarve, cv_z, s);
+           if (gz > 1) {
+             const dim3 grid(static_cast<unsigned>(m_blks128), static_cast<unsigned>(gz));
+-            m5_fitq1_packed_imma_128x16_lean_kernel<C, true, NS, MINB, PAIR><<<grid, 256, 0, s>>>(
++            m5_fitq1_packed_imma_128x16_lean_kernel<C, true, NS, MINB, PAIR, NT><<<grid, 256, 0, s>>>(
+                 streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs,
+                 gz, sc.d_ws, sc.d_cnt);
+           } else {
+-            m5_fitq1_packed_imma_128x16_lean_kernel<C, false, NS, MINB, PAIR><<<static_cast<unsigned>(m_blks128), 256, 0, s>>>(
++            m5_fitq1_packed_imma_128x16_lean_kernel<C, false, NS, MINB, PAIR, NT><<<static_cast<unsigned>(m_blks128), 256, 0, s>>>(
+                 streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs);
+           }
+         };
+         switch (fitq1_lean_env().mode) {
+-          case 6: launch_lean.template operator()<4, 5, true>(); break;
+-          case 5: launch_lean.template operator()<4, 4, true>(); break;
+-          case 4: launch_lean.template operator()<2, 4, true>(); break;
+-          case 3: launch_lean.template operator()<4, 5, false>(); break;
+-          case 2: launch_lean.template operator()<4, 4, false>(); break;
+-          default: launch_lean.template operator()<2, 4, false>(); break;
++          case 6:
++            if (R > 16) launch_lean.template operator()<4, 4, true, 4>();
++            else launch_lean.template operator()<4, 5, true, 2>();
++            break;
++          case 5:
++            if (R > 16) launch_lean.template operator()<4, 4, true, 4>();
++            else launch_lean.template operator()<4, 4, true, 2>();
++            break;
++          case 4:
++            if (R > 16) launch_lean.template operator()<2, 4, true, 4>();
++            else launch_lean.template operator()<2, 4, true, 2>();
++            break;
++          case 3: launch_lean.template operator()<4, 5, false, 2>(); break;
++          case 2: launch_lean.template operator()<4, 4, false, 2>(); break;
++          default: launch_lean.template operator()<2, 4, false, 2>(); break;
+         }
+       }
+     } else if (use_imma_128x16) {
+@@ -7408,11 +7426,11 @@ void fitq1_reduce_cells_kcheck(const float* cell_out, const int32_t* cell_row,
+ int run_fitq1_lean_bench(int dev) {
+   if (cudaSetDevice(dev) != cudaSuccess) return 1;
+   struct Shape { const char* name; int M, K; };
+-  const std::array<Shape, 4> shapes{{{"gate_up", 39936, 6656}, {"down", 6656, 19968}, {"attn", 13312, 6656}, {"attn_o", 6656, 6656}}};
++  const std::array<Shape, 4> shapes{{{"gate_up", 39936, 6656}, {"down", 6656, 19968}, {"attn", 8704, 6656}, {"attn_o", 6656, 4096}}};
+   constexpr int kMaxMK = 39936 * 6656;
+   constexpr int kMaxM = 39936;
+   constexpr int kMaxKc = 19968;
+-  constexpr int kR = 16;
++  constexpr int kR = 32;
+   const size_t w_bytes = static_cast<size_t>(kMaxMK) / 256 * 48 * 4;
+   uint32_t *d_w = nullptr, *d_sg = nullptr;
+   uint16_t* d_sr = nullptr;
+@@ -7480,7 +7498,7 @@ int run_fitq1_lean_bench(int dev) {
+       std::vector<float> h0(static_cast<size_t>(kR) * sh.M), h1(h0.size());
+       std::array<bool, 7> same;
+       same.fill(true);
+-      for (const int R : {16, 11, 8}) {
++      for (const int R : {16, 11, 8, 32, 19}) {
+         (void)run(d_y0, R, 1, 0, 0);
+         const size_t nb = static_cast<size_t>(R) * sh.M * sizeof(float);
+         VX_CK(cudaMemcpy(h0.data(), d_y0, nb, cudaMemcpyDeviceToHost));
+@@ -7494,13 +7512,14 @@ int run_fitq1_lean_bench(int dev) {
+       }
+       const int n = 200;
+       const double t0 = run(d_y0, 16, n, 0, 0);
+-      std::printf(" %-8s W=%d stock %.3f ms (%.0f GB/s)\n", sh.name, W, t0, gb / t0 * 1e3);
++      std::printf(" %-8s W=%d stock %.3f ms (%.0f GB/s) R24 %.3f R32 %.3f\n", sh.name, W, t0, gb / t0 * 1e3,
++                  run(d_y0, 24, n / 2, 0, 0), run(d_y0, 32, n / 2, 0, 0));
+       for (int mode = 1; mode <= 6; ++mode) {
+         const bool ok = same[static_cast<size_t>(mode)];
+         if (!ok) ++failures;
+         const double t1 = run(d_y1, 16, n, mode, 0);
+-        std::printf("   lean%d [%s] %.3f ms (%.0f GB/s) R8 %.3f |", mode, ok ? "PASS" : "FAIL", t1, gb / t1 * 1e3,
+-                    run(d_y1, 8, n / 2, mode, 0));
++        std::printf("   lean%d [%s] %.3f ms (%.0f GB/s) R8 %.3f R24 %.3f R32 %.3f |", mode, ok ? "PASS" : "FAIL", t1,
++                    gb / t1 * 1e3, run(d_y1, 8, n / 2, mode, 0), run(d_y1, 24, n / 2, mode, 0), run(d_y1, 32, n / 2, mode, 0));
+         if (sh.M <= Fitq1SplitKScratch::kAllocRows) {
+           for (const int gz : {1, 2, 3, 4, 5, 6, 8}) std::printf(" gz%d %.3f", gz, run(d_y1, 16, n / 2, mode, gz));
+         }
+-- 
+2.54.0.windows.1
+
